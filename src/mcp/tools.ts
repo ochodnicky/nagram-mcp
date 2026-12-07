@@ -159,6 +159,7 @@ function recipeOut(r: RecipeSummary) {
     meal_types: r.meal_types,
     nutrition_per_portion: r.per_portion,
     ideal_portions: r.ideal_portions,
+    status: r.status && r.status !== 'Approved' ? r.status : undefined,
   };
 }
 
@@ -468,7 +469,7 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
       title: 'Create a saved meal (own recipe)',
       description:
         'Create a saved meal ("moje jídla") from a list of foods — the closest thing to the user\'s own recipe: it keeps the foods with their amounts, the totals, and a free-text description (put the preparation steps there). ' +
-        'Later it is logged in one go with log_my_meal. Every food needs a food_id (search_food / list_my_foods; create_own_food for what the database lacks) and a quantity, exactly like log_food: amount with unit as the food is measured, or portions. ' +
+        'It has no preparation method of its own beyond the free text; for a full recipe with steps use create_my_recipe. Later it is logged in one go with log_my_meal. Every food needs a food_id (search_food / list_my_foods; create_own_food for what the database lacks) and a quantity, exactly like log_food: amount with unit as the food is measured, or portions. ' +
         'Everything is checked before anything is written. Nothing is logged in the diary. Creating the same name twice makes two saved meals; remove one with delete_my_meal.',
       inputSchema: z.object({
         name: z.string().min(1).max(120).describe('Name of the meal / recipe.'),
@@ -531,6 +532,117 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
     guard('delete_my_meal', async ({ meal_id }) => {
       const r = await nagram.deleteSavedMeal(meal_id);
       return json({ deleted: { meal_id, name: r.name } });
+    }),
+  );
+
+  const recipeIngredientSchema = z.object({
+    food_id: z.string().min(1),
+    amount: z.number().positive().describe('Quantity for the WHOLE recipe, in the food\'s own unit (give unit too).'),
+    unit: z.enum(['g', 'ml', 'piece']).describe('Must match the food\'s unit (search_food says which).'),
+  });
+  const recipeOptions = {
+    difficulty: z.enum(['Easy', 'Medium', 'Difficult']).optional(),
+    cooking_type: z.enum(['Warm', 'Cold']).optional().describe('Warm = za tepla, Cold = za studena.'),
+    meal_types: z.array(mealType()).max(6).optional().describe('Which meals it suits.'),
+    resting_minutes: z.number().int().min(1).max(10_080).optional().describe('Resting / waiting time in minutes, if any.'),
+    no_side_dish: z.boolean().optional().describe('True when it is a complete meal that needs no side dish.'),
+  };
+  const recipeOpts = (o: { difficulty?: 'Easy' | 'Medium' | 'Difficult'; cooking_type?: 'Warm' | 'Cold'; meal_types?: MealType[]; resting_minutes?: number; no_side_dish?: boolean }) => ({
+    difficulty: o.difficulty,
+    cookingType: o.cooking_type,
+    mealTypes: o.meal_types,
+    restingMinutes: o.resting_minutes,
+    noSideDish: o.no_side_dish,
+  });
+  const myRecipeOut = (r: Awaited<ReturnType<NagramClient['getRecipe']>>) => ({ ...recipeOut(r), diet_types: r.diet_types, ingredients: r.ingredients.map(i => ({ name: i.name, amount_per_portion: i.amount, unit: i.unit, nutrients: i.nutrients })), steps: r.steps });
+
+  register(
+    'list_my_recipes',
+    {
+      title: 'List my own recipes',
+      description: 'The recipes the user created themselves ("Mnou vytvořené"), newest first, with nutrition per portion. Log one with log_recipe, read it with get_recipe. The public catalogue is search_recipes.',
+      inputSchema: z.object({ limit: z.number().int().min(1).max(50).optional().describe('Defaults to 20.'), offset: z.number().int().min(0).optional() }),
+      annotations: READ,
+    },
+    guard('list_my_recipes', async ({ limit, offset }) => {
+      const page = await nagram.listMyRecipes(limit ?? 20, offset ?? 0);
+      return json({ results: page.items.map(recipeOut), total: page.total });
+    }),
+  );
+
+  register(
+    'create_my_recipe',
+    {
+      title: 'Create my own recipe',
+      description:
+        'Create a recipe of the user\'s own ("Vytvořit recept"): name, portions, time, ingredients and cooking steps. Ingredients are foods (food_id from search_food / list_my_foods; create_own_food for what is missing) with the quantity for the WHOLE recipe in each food\'s own unit; ' +
+        'the site stores and reports it per portion. The recipe is usable at once (log it with log_recipe) and visible to this account only (status Pending). Everything is checked before anything is written. ' +
+        'Calling it twice makes two recipes; fix one with update_my_recipe or remove it with delete_my_recipe.',
+      inputSchema: z.object({
+        name: z.string().min(1).max(120),
+        portions: z.number().int().min(1).max(100).describe('How many portions the ingredient quantities make.'),
+        time_minutes: z.number().int().min(1).max(1440).describe('Preparation time in minutes.'),
+        ingredients: z.array(recipeIngredientSchema).min(1).max(40),
+        steps: z.array(z.string().min(1).max(2000)).min(1).max(40).describe('The cooking steps in order, one string each (no numbering needed).'),
+        ...recipeOptions,
+      }),
+      annotations: ADD,
+    },
+    guard('create_my_recipe', async ({ name, portions, time_minutes, ingredients, steps, ...opts }) => {
+      const r = await nagram.createRecipe({
+        name,
+        portions,
+        timeMinutes: time_minutes,
+        ingredients: ingredients.map(i => ({ foodId: i.food_id, amount: i.amount, unit: i.unit })),
+        steps,
+        ...recipeOpts(opts),
+      });
+      return json({ created: myRecipeOut(r) });
+    }),
+  );
+
+  register(
+    'update_my_recipe',
+    {
+      title: 'Change my own recipe',
+      description:
+        'Change a recipe the user created (recipe_id or slug from list_my_recipes; catalogue recipes cannot be changed). Name, time_minutes, steps and the options change on their own; ' +
+        'ingredients and portions go together (the quantities are for the whole recipe), or neither. Only what is given changes. Lines already logged from the recipe keep their values.',
+      inputSchema: z.object({
+        recipe: z.string().min(1).describe('recipe_id or slug of your own recipe.'),
+        name: z.string().min(1).max(120).optional(),
+        time_minutes: z.number().int().min(1).max(1440).optional(),
+        portions: z.number().int().min(1).max(100).optional().describe('Only together with ingredients.'),
+        ingredients: z.array(recipeIngredientSchema).min(1).max(40).optional().describe('The full new ingredient list with quantities for the whole recipe. Only together with portions.'),
+        steps: z.array(z.string().min(1).max(2000)).min(1).max(40).optional().describe('The full new list of steps.'),
+        ...recipeOptions,
+      }),
+      annotations: OVERWRITE,
+    },
+    guard('update_my_recipe', async ({ recipe, name, time_minutes, portions, ingredients, steps, ...opts }) => {
+      const r = await nagram.updateRecipe(recipe, {
+        name,
+        timeMinutes: time_minutes,
+        portions,
+        ingredients: ingredients?.map(i => ({ foodId: i.food_id, amount: i.amount, unit: i.unit })),
+        steps,
+        ...recipeOpts(opts),
+      });
+      return json({ updated: myRecipeOut(r) });
+    }),
+  );
+
+  register(
+    'delete_my_recipe',
+    {
+      title: 'Delete my own recipe',
+      description: 'Delete a recipe the user created (recipe_id or slug from list_my_recipes). Catalogue recipes are refused. Lines already logged from it stay in the diary. Confirm with the user first.',
+      inputSchema: z.object({ recipe: z.string().min(1) }),
+      annotations: OVERWRITE,
+    },
+    guard('delete_my_recipe', async ({ recipe }) => {
+      const r = await nagram.deleteRecipe(recipe);
+      return json({ deleted: { name: r.name } });
     }),
   );
 

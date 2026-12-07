@@ -35,7 +35,7 @@ export const SERVER_INSTRUCTIONS =
   'Dates are yyyy-MM-dd. Every food is measured in g, ml or piece: search_food says which, and log_food needs the amount in exactly that unit ("3 eggs" = amount 3, unit piece) or portions of the default portion. ' +
   'For "my favourite ..." or "my usual ..." call list_my_foods first. A dish that is not in the database: create_own_food / log_custom_food. ' +
   'What they ate: get_day (one day, with goals, remaining amounts and water), get_diary_range (a few days), get_nutrient_ranking (top sources); trends over weeks: get_stats_range and get_body_history. ' +
-  'Recipes: search_recipes / get_recipe / log_recipe (the public catalogue); the user\'s own saved meals (their own recipes) are list_my_meals / log_my_meal, created with create_my_meal (foods and amounts, steps in the description) or save_meal_from_diary. ' +
+  'Recipes: search_recipes / get_recipe / log_recipe (the public catalogue); the user\'s own saved meals (their own recipes) are list_my_meals / log_my_meal, created with create_my_meal (foods and amounts) or save_meal_from_diary. The user\'s own full recipes (ingredients plus steps, "Mnou vytvořené") are list_my_recipes / create_my_recipe / update_my_recipe / delete_my_recipe and are logged with log_recipe. ' +
   'Goals: get_goals first, update_goals only after the user agrees. ' +
   'Every tool that is not read-only writes to the real diary or settings: confirm first when anything is ambiguous, and never retry a write blindly — check with get_day first. ' +
   'copy_day REPLACES the target day; delete_day and replace: true are irreversible, so ask before using them.';

@@ -95,6 +95,9 @@ Tools that **change the diary** are marked ✏️. The agent should call them on
 | `update_goals` ✏️ | Change goals the way the app's form does: for one day or from that day on, and — when the day is today — the account defaults too. kcal and kJ are kept in step; only the given values change; the result shows before and after. |
 | `search_recipes` / `get_recipe` | Search the public recipe catalogue (nutrition **per portion**, time, difficulty); one recipe with ingredients and steps. |
 | `list_favorite_recipes` / `set_favorite_recipe` ✏️ | Favourite recipes. |
+| `list_my_recipes` | The recipes you created yourself ("Mnou vytvořené"), newest first. |
+| `create_my_recipe` ✏️ | Create your own recipe ("Vytvořit recept"): name, portions, time, ingredients (foods with the quantity for the **whole** recipe, in each food's own unit) and cooking steps; optionally difficulty, warm/cold, meals, resting time. Usable at once with `log_recipe`; visible to your account only (status Pending). |
+| `update_my_recipe` ✏️ / `delete_my_recipe` ✏️ | Change or delete a recipe of your own (catalogue recipes are refused). Ingredients and portions are changed together. Lines already logged from a deleted recipe stay in the diary. |
 
 Activities (from a watch or phone) are shown by `get_day`; the site's web app has no way to add them, so there is no tool for it.
 
@@ -172,7 +175,7 @@ With `--write`, every write happens on **two consecutive empty days at least 30 
 
 ### Not implemented
 
-Deliberately left out: administration, shopping cart, payments and subscriptions, circles and posts, account and password settings, photo/AI analysis of a plate (`analyze_image`), meal plans from a dietitian and their PDF export, recipe modifications ("modified recipes"), and editing or deleting your own foods (deleting could affect diary lines that use them). Activities cannot be added (the site's web app has no endpoint for it).
+Deliberately left out: administration, shopping cart, payments and subscriptions, circles and posts, account and password settings, photo/AI analysis of a plate (`analyze_image`), meal plans from a dietitian and their PDF export, recipe modifications ("modified recipes"), recipe photos, and editing or deleting your own foods (deleting could affect diary lines that use them). Activities cannot be added (the site's web app has no endpoint for it).
 
 ## How it works
 

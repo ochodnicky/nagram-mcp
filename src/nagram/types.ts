@@ -83,9 +83,13 @@ export interface RecipeSummary {
   per_portion: Nutrients;
   /** The portion count the recipe was written for. */
   ideal_portions: number | null;
+  /** "Approved" for the catalogue; the user's own recipes start as "Pending" (usable at once, visible to this account only). */
+  status: string | null;
 }
 
 export interface RecipeIngredient {
+  /** The food this line refers to. */
+  food_id: string | null;
   name: string;
   amount: number | null;
   unit: string;

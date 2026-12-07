@@ -218,6 +218,21 @@ export interface OwnFoodInput {
   package_size?: number | null;
 }
 
+export interface RecipeInput {
+  name: string;
+  /** How many portions the quantities below make. */
+  portions: number;
+  timeMinutes: number;
+  /** Quantities of the WHOLE recipe, in each food's own unit. */
+  ingredients: Array<{ foodId: string; amount: number; unit: FoodUnit }>;
+  steps: string[];
+  restingMinutes?: number;
+  difficulty?: 'Easy' | 'Medium' | 'Difficult';
+  cookingType?: 'Warm' | 'Cold';
+  mealTypes?: MealType[];
+  noSideDish?: boolean;
+}
+
 export interface GoalsInput {
   kcal?: number;
   kilojoules?: number;
@@ -257,7 +272,7 @@ export class NagramClient {
   constructor(private readonly credentials: NagramCredentials) {
     // Two overlapping tool calls must not both decide "this day has no Lunch yet" and create two blocks,
     // or roll back a block the other one has just filled. So the multi-step writes are serialised.
-    for (const name of ['logFood', 'logRecipe', 'updateEntry', 'deleteEntry', 'deleteDay', 'copyMeal', 'copyDay', 'logSavedMeal', 'createSavedMeal', 'saveMealFromDiary', 'deleteSavedMeal'] as const) {
+    for (const name of ['logFood', 'logRecipe', 'updateEntry', 'deleteEntry', 'deleteDay', 'copyMeal', 'copyDay', 'logSavedMeal', 'createSavedMeal', 'saveMealFromDiary', 'deleteSavedMeal', 'createRecipe', 'updateRecipe', 'deleteRecipe'] as const) {
       const original = this[name].bind(this) as (...args: unknown[]) => Promise<unknown>;
       (this as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => this.exclusive(() => original(...args));
     }
@@ -639,6 +654,124 @@ export class NagramClient {
     const recipe = r.status === 200 && isRecord(r.json) ? parseRecipe(r.json) : null;
     if (!recipe) throw new NagramError(`Unknown recipe "${key}". Get ids and slugs from search_recipes.`);
     return recipe;
+  }
+
+  /** The recipes the user created ("Mnou vytvořené"), newest first, whatever their status. */
+  async listMyRecipes(limit: number, offset: number): Promise<Page<RecipeSummary>> {
+    const { results, count } = await this.list(`/recipe?creator=${await this.me()}&limit=${limit}&offset=${offset}`);
+    return { items: results.map(parseRecipeSummary).filter((r): r is RecipeSummary => r !== null), total: count };
+  }
+
+  /** One of the user's own recipes by id or slug; anything else (a catalogue recipe) is refused. */
+  private async ownRecipe(idOrSlug: string): Promise<RecipeSummary> {
+    const key = idOrSlug.trim();
+    for (let offset = 0; offset < 500; offset += 50) {
+      const page = await this.listMyRecipes(50, offset);
+      const found = page.items.find(r => r.recipe_id === key || r.slug === key);
+      if (found) return found;
+      if (offset + 50 >= page.total) break;
+    }
+    throw new NagramError(`"${key}" is not one of your own recipes. Get ids from list_my_recipes (catalogue recipes cannot be changed).`);
+  }
+
+  /** Validates the foods of a recipe and returns them with the quantity of the WHOLE recipe, the way the site's form sends it. */
+  private async recipeIngredients(items: Array<{ foodId: string; amount: number; unit: FoodUnit }>): Promise<Array<{ ingredient: string; amount: string; count_macros: boolean; segment: string }>> {
+    if (items.length === 0) throw new NagramError('A recipe needs at least one ingredient.');
+    if (items.length > 40) throw new NagramError('At most 40 ingredients per recipe.');
+    const out: Array<{ ingredient: string; amount: string; count_macros: boolean; segment: string }> = [];
+    for (const item of items) {
+      const food = await this.getFood(item.foodId);
+      const amount = this.resolveAmount(food, { amount: item.amount, unit: item.unit });
+      out.push({ ingredient: food.food_id, amount: amount.toFixed(2), count_macros: true, segment: 'Main' });
+    }
+    return out;
+  }
+
+  /** The steps object the site stores: step 0 is the standing note about the portion count, the cooking steps follow. */
+  private recipeSteps(portions: number, steps: string[]): Record<string, { step_title: string; step_text: string }> {
+    const clean = steps.map(t => t.trim()).filter(t => t !== '');
+    if (clean.length === 0) throw new NagramError('A recipe needs at least one step.');
+    const out: Record<string, { step_title: string; step_text: string }> = { '0': { step_title: '0. Krok', step_text: `Ideální počet porcí ${portions}.` } };
+    // The site accepts a missing title when creating but answers "Incorrect recipe steps format" to a change, so every step gets the app's own "1. Krok" title.
+    clean.forEach((text, i) => (out[String(i + 1)] = { step_title: `${i + 1}. Krok`, step_text: text }));
+    return out;
+  }
+
+  /**
+   * Creates one of the user's own recipes. `ingredients` carry the quantity of the WHOLE
+   * recipe; the site stores it per portion (the nutrition it reports is per portion too).
+   * It starts as "Pending": usable at once, visible to this account only.
+   */
+  async createRecipe(input: RecipeInput): Promise<Recipe> {
+    const name = input.name.trim();
+    if (name === '') throw new NagramError('Give the recipe a name.');
+    if (!Number.isInteger(input.portions) || input.portions < 1 || input.portions > 100) throw new NagramError('portions must be a whole number from 1 to 100.');
+    if (!Number.isInteger(input.timeMinutes) || input.timeMinutes < 1 || input.timeMinutes > 1440) throw new NagramError('time_minutes must be a whole number from 1 to 1440.');
+    const body: Record<string, unknown> = {
+      name,
+      portion_size: input.portions,
+      time_minutes: input.timeMinutes,
+      ingredients: await this.recipeIngredients(input.ingredients),
+      steps: this.recipeSteps(input.portions, input.steps),
+    };
+    this.addRecipeOptions(body, input);
+    const { json } = await this.ok('/recipe', { method: 'POST', body });
+    const recipe = isRecord(json) ? parseRecipe(json) : null;
+    if (!recipe) throw new NagramError('The site created the recipe but sent no usable answer; check with list_my_recipes.');
+    return recipe;
+  }
+
+  private addRecipeOptions(body: Record<string, unknown>, input: Partial<RecipeInput>): void {
+    if (input.restingMinutes !== undefined) body['resting_time'] = input.restingMinutes;
+    if (input.difficulty !== undefined) body['difficulty'] = input.difficulty;
+    if (input.cookingType !== undefined) body['cooking_type'] = input.cookingType;
+    if (input.mealTypes !== undefined) body['meal_types'] = input.mealTypes;
+    if (input.noSideDish !== undefined) body['no_side_dish'] = input.noSideDish;
+  }
+
+  /**
+   * Changes one of the user's own recipes. Name, time and steps change on their own; the
+   * ingredients and the portion count go together (the site stores per-portion quantities,
+   * so a new portion count only means something next to the quantities for the whole recipe).
+   */
+  async updateRecipe(idOrSlug: string, input: Partial<RecipeInput>): Promise<Recipe> {
+    const own = await this.ownRecipe(idOrSlug);
+    const current = await this.getRecipe(own.slug);
+    if ((input.ingredients === undefined) !== (input.portions === undefined)) {
+      throw new NagramError('Give ingredients and portions together (the quantities are for the whole recipe, so a new portion count needs them), or neither.');
+    }
+    if (Object.keys(input).filter(k => input[k as keyof RecipeInput] !== undefined).length === 0) throw new NagramError('Nothing to change.');
+    const portions = input.portions ?? current.ideal_portions ?? 1;
+    if (!Number.isInteger(portions) || portions < 1 || portions > 100) throw new NagramError('portions must be a whole number from 1 to 100.');
+    const ingredients = input.ingredients
+      ? await this.recipeIngredients(input.ingredients)
+      : current.ingredients.map(i => ({
+          ingredient: i.food_id ?? '',
+          amount: ((i.amount ?? 0) * portions).toFixed(2),
+          count_macros: i.counted,
+          segment: 'Main',
+        }));
+    if (ingredients.some(i => i.ingredient === '')) throw new NagramError('The recipe has an ingredient the site did not identify; change it in the app.');
+    const steps = input.steps ?? current.steps;
+    const body: Record<string, unknown> = {
+      name: input.name?.trim() || current.name,
+      portion_size: portions,
+      time_minutes: input.timeMinutes ?? current.time_minutes ?? 1,
+      ingredients,
+      steps: this.recipeSteps(portions, steps),
+    };
+    this.addRecipeOptions(body, input);
+    const { json } = await this.ok(`/recipe/${own.slug}`, { method: 'PATCH', body });
+    const recipe = isRecord(json) ? parseRecipe(json) : null;
+    if (!recipe) throw new NagramError('The site changed the recipe but sent no usable answer; check with get_recipe.');
+    return recipe;
+  }
+
+  /** Deletes one of the user's own recipes; lines already logged from it stay in the diary (verified). */
+  async deleteRecipe(idOrSlug: string): Promise<{ name: string }> {
+    const own = await this.ownRecipe(idOrSlug);
+    await this.ok(`/recipe/${own.recipe_id}`, { method: 'DELETE' });
+    return { name: own.name };
   }
 
   async setFavoriteRecipe(recipeId: string, favorite: boolean): Promise<void> {

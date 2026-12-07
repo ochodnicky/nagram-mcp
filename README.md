@@ -95,6 +95,9 @@ Nástroje, které **mění jídelníček**, jsou označené ✏️. Agent je má
 | `update_goals` ✏️ | Změní cíle tak, jak to dělá formulář aplikace: pro jeden den nebo od něj dál, a — je-li to dnešek — i výchozí cíle účtu. kcal a kJ drží v souladu; mění se jen zadané hodnoty; výsledek ukáže před a po. |
 | `search_recipes` / `get_recipe` | Hledání ve veřejném katalogu receptů (živiny **na porci**, čas, obtížnost); jeden recept se surovinami a postupem. |
 | `list_favorite_recipes` / `set_favorite_recipe` ✏️ | Oblíbené recepty. |
+| `list_my_recipes` | Recepty, které jste sami vytvořili („Mnou vytvořené“), od nejnovějších. |
+| `create_my_recipe` ✏️ | Vytvoří vlastní recept („Vytvořit recept“): název, porce, čas, suroviny (potraviny s množstvím na **celý** recept v jednotce dané potraviny) a kroky postupu; volitelně obtížnost, za tepla/za studena, jídla a odpočinek. Použitelný hned přes `log_recipe`; vidí ho jen váš účet (stav Pending). |
+| `update_my_recipe` ✏️ / `delete_my_recipe` ✏️ | Změní nebo smaže vlastní recept (katalogové se odmítnou). Suroviny a porce se mění spolu. Záznamy už zapsané ze smazaného receptu v jídelníčku zůstanou. |
 
 Aktivity (z hodinek nebo telefonu) ukazuje `get_day`; webová aplikace nemá způsob, jak je přidat, takže na to nástroj není.
 

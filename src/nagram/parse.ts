@@ -103,6 +103,7 @@ export function parseRecipeSummary(raw: Raw): RecipeSummary | null {
     meal_types: Array.isArray(raw['meal_types']) ? raw['meal_types'].filter((m): m is string => typeof m === 'string') : [],
     per_portion: rounded(recipeNutrients(raw)),
     ideal_portions: num(raw['portion_size']),
+    status: str(raw['status']),
   };
 }
 
@@ -120,6 +121,7 @@ export function parseRecipe(raw: Raw): Recipe | null {
     })
     .filter(s => s !== '');
   const ingredients = rawList(raw['ingredients']).map(i => ({
+    food_id: str(i['ingredient']),
     name: str(i['name']) ?? '',
     amount: num(i['amount']),
     unit: unitOf(i['weight_units']),
