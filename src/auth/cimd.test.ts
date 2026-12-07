@@ -62,6 +62,13 @@ test('refuses documents that do not name themselves, carry secrets, or are not p
   for (const [label, fetched] of cases) assert.throws(() => validateDocument(ID, fetched), Error, label);
 });
 
+test('a client that prefers private_key_jwt but also supports "none" (ChatGPT) is accepted as a public client', () => {
+  const chatgpt = { ...good, token_endpoint_auth_method: 'private_key_jwt', token_endpoint_auth_methods_supported: ['none', 'private_key_jwt'], jwks_uri: 'https://client.example.com/jwks.json' };
+  const client = validateDocument(ID, doc(chatgpt));
+  assert.equal(client.token_endpoint_auth_method, 'none');
+  assert.throws(() => validateDocument(ID, doc({ ...chatgpt, token_endpoint_auth_methods_supported: ['private_key_jwt'] })), /not supported/);
+});
+
 test('cache lifetime follows max-age within a one-minute to one-day window', () => {
   assert.equal(cacheLifetimeMs(undefined), 3_600_000);
   assert.equal(cacheLifetimeMs('max-age=600'), 600_000);

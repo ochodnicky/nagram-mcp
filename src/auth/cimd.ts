@@ -186,6 +186,7 @@ const DocumentSchema = z.looseObject({
   client_uri: z.string().max(2000).optional(),
   redirect_uris: z.array(redirectUri).min(1).max(20),
   token_endpoint_auth_method: z.string().optional(),
+  token_endpoint_auth_methods_supported: z.array(z.string()).optional(),
   grant_types: z.array(z.string()).optional(),
   response_types: z.array(z.string()).optional(),
   scope: z.string().optional(),
@@ -207,7 +208,11 @@ export function validateDocument(clientId: string, fetched: FetchedDocument): Ci
   if (doc.client_id !== clientId) throw new Error('metadata document client_id does not match its URL');
   if ('client_secret' in doc || 'client_secret_expires_at' in doc) throw new Error('metadata document must not contain a client secret');
   const method = doc.token_endpoint_auth_method ?? 'none';
-  if (method !== 'none') throw new Error(`token_endpoint_auth_method "${method}" is not supported; only public clients ("none") can use a metadata document here`);
+  // A client may prefer another method (ChatGPT lists private_key_jwt) yet say it also supports "none".
+  // This server only offers "none" and "client_secret_post" in its metadata, so such a client negotiates
+  // "none": it is treated as a public client, protected by PKCE, and no client assertion is ever trusted.
+  const canBePublic = method === 'none' || (doc.token_endpoint_auth_methods_supported?.includes('none') ?? false);
+  if (!canBePublic) throw new Error(`token_endpoint_auth_method "${method}" is not supported; only public clients ("none") can use a metadata document here`);
   if (doc.grant_types && !doc.grant_types.includes('authorization_code')) throw new Error('metadata document does not allow the authorization_code grant');
   if (doc.response_types && !doc.response_types.includes('code')) throw new Error('metadata document does not allow the code response type');
   return {
