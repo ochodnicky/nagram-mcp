@@ -93,7 +93,10 @@ Tools that **change the diary** are marked ✏️. The agent should call them on
 |---|---|
 | `get_goals` | The goals of a day, the defaults new days start from, the goal type, the activity level, the plan. Personal fields (e-mail, address, birth date) are never returned. |
 | `update_goals` ✏️ | Change goals the way the app's form does: for one day or from that day on, and — when the day is today — the account defaults too. kcal and kJ are kept in step; only the given values change; the result shows before and after. |
-| `search_recipes` / `get_recipe` | Search the public recipe catalogue (nutrition **per portion**, time, difficulty); one recipe with ingredients and steps. |
+| `search_recipes` / `get_recipe` | Search the public recipe catalogue (nutrition **per portion**, time, difficulty) by name and/or the site's filters (meals, diet, vegan/vegetarian, calories, time, difficulty, warm/cold, order by protein/calories/…, foods to include or leave out); one recipe with ingredients and steps. |
+| `list_recipe_filters` / `save_recipe_filter` ✏️ / `delete_recipe_filter` ✏️ | The recipe filters saved on the site ("Filtry"): list them, save a new one or replace one, delete one. `search_recipes` can apply one by name. |
+| `list_modified_recipes` | The catalogue recipes you saved a modified version of ("Modifikované recepty"), with the original. Read-only. |
+| `reorder_my_meals` ✏️ | Set the order of the saved meals ("moje jídla"). |
 | `list_favorite_recipes` / `set_favorite_recipe` ✏️ | Favourite recipes. |
 | `list_my_recipes` | The recipes you created yourself ("Mnou vytvořené"), newest first. |
 | `create_my_recipe` ✏️ | Create your own recipe ("Vytvořit recept"): name, portions, time, ingredients (foods with the quantity for the **whole** recipe, in each food's own unit) and cooking steps; optionally difficulty, warm/cold, meals, resting time. Usable at once with `log_recipe`; visible to your account only (status Pending). |

@@ -87,6 +87,12 @@ export interface RecipeSummary {
   status: string | null;
 }
 
+/** A modification of a catalogue recipe the user saved ("Modifikované recepty"). Nutrition is per portion, as for any recipe. */
+export interface ModifiedRecipe extends RecipeSummary {
+  /** Slug of the catalogue recipe it was made from. */
+  original_slug: string | null;
+}
+
 export interface RecipeIngredient {
   /** The food this line refers to. */
   food_id: string | null;

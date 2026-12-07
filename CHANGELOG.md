@@ -7,8 +7,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `search_recipes` listed every catalogue recipe twice (once more as the variant made for another diet). It now asks for the "Without restrictions" list, as the site's own page does.
+
 ### Added
 
+- `search_recipes` takes the site's filters (diet, vegan/vegetarian, meal, calories and time ranges, difficulty, warm/cold, order, foods to include / leave out / "at home"), works with a filter alone, and pages with `offset`. 45 tools in total.
+- Saved recipe filters ("Filtry"): `list_recipe_filters`, `save_recipe_filter`, `delete_recipe_filter`; `search_recipes` can apply one with `saved_filter`. Ranges stay inside the site's sliders (10-120 min, 50-850 kcal), and foods are not kept in a saved filter (the site's own form can).
+- `list_modified_recipes`: the modified recipes ("Modifikované recepty"), read-only.
+- `reorder_my_meals`: the order of the saved meals ("moje jídla").
 - Own recipes ("Vytvořit recept" / "Mnou vytvořené"): `list_my_recipes`, `create_my_recipe`, `update_my_recipe`, `delete_my_recipe`. Ingredient quantities are for the whole recipe (the site stores them per portion); they are validated before anything is written. 40 tools in total.
 - `create_my_meal`, `save_meal_from_diary` and `delete_my_meal`: create and remove saved meals ("moje jídla") from foods and amounts, with a free-text description for preparation steps. 36 tools in total.
 

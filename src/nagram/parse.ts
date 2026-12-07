@@ -17,6 +17,7 @@ import {
   type Recipe,
   type RecipeSummary,
   type SavedMeal,
+  type ModifiedRecipe,
   type StatsDay,
   type WaterLog,
   UNIT_FROM_SITE,
@@ -105,6 +106,12 @@ export function parseRecipeSummary(raw: Raw): RecipeSummary | null {
     ideal_portions: num(raw['portion_size']),
     status: str(raw['status']),
   };
+}
+
+export function parseModifiedRecipe(raw: Raw): ModifiedRecipe | null {
+  const summary = parseRecipeSummary(raw);
+  if (!summary) return null;
+  return { ...summary, original_slug: str(raw['og_recipe_slug']) };
 }
 
 export function parseRecipe(raw: Raw): Recipe | null {

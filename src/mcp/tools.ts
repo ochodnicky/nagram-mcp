@@ -31,6 +31,17 @@ import {
   withCallContext,
 } from '../nagram/client.js';
 import { entriesToCsv } from '../nagram/export.js';
+import {
+  COOKING_TYPES,
+  DIET_TYPES,
+  DIETARY_GOALS,
+  DIETARY_PREFERENCES,
+  DIFFICULTIES,
+  ORDER_FIELDS,
+  RECIPE_MEAL_TYPES,
+  mergeFilters,
+  type RecipeFilter,
+} from '../nagram/recipe-filter.js';
 import { progressAgainstGoals, sumNutrients } from '../nagram/nutrition.js';
 import { RANKABLE_NUTRIENTS, rankNutrient } from '../nagram/ranking.js';
 import { summarizeStats } from '../nagram/stats.js';
@@ -535,6 +546,20 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
     }),
   );
 
+  register(
+    'reorder_my_meals',
+    {
+      title: 'Reorder my saved meals',
+      description: 'Set the order of the saved meals ("moje jídla") as list_my_meals shows them: meal_ids in the order wanted, first one first. Saved meals left out follow after them in their present order. Only saved meals are accepted. Nothing is deleted.',
+      inputSchema: z.object({ meal_ids: z.array(z.string().min(1)).min(1).max(100).describe('Saved meal ids from list_my_meals, in the new order.') }),
+      annotations: OVERWRITE,
+    },
+    guard('reorder_my_meals', async ({ meal_ids }) => {
+      const ordered = await nagram.reorderSavedMeals(meal_ids);
+      return json({ order: ordered.map((m, i) => ({ position: i + 1, meal_id: m.meal_id, name: m.name })) });
+    }),
+  );
+
   const recipeIngredientSchema = z.object({
     food_id: z.string().min(1),
     amount: z.number().positive().describe('Quantity for the WHOLE recipe, in the food\'s own unit (give unit too).'),
@@ -1003,19 +1028,109 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
 
   // =============================================================== recipes
 
+  const foodIds = (what: string) => z.array(z.string().min(1)).max(20).optional().describe(`Food ids (search_food). ${what}`);
+  /** The filter of the site's recipe page. Every field is optional; what is left out narrows nothing. */
+  const filterShape = {
+    diet: z.enum(DIET_TYPES).optional().describe('Diet the recipe suits, e.g. "Gluten free", "Diabetic", "Lactose intolerant". Default "Without restrictions".'),
+    dietary_preference: z.enum(DIETARY_PREFERENCES).optional().describe('"Vegetarian", "Vegan", "Pescetarian"; "All" (default) means no restriction.'),
+    dietary_goal: z.enum(DIETARY_GOALS).optional().describe('Recipes marked for a goal: "Weight loss", "Weight gain", "Eat healthy" (= weight loss); "Weight maintain" (default) means none.'),
+    meal_types: z.array(z.enum(RECIPE_MEAL_TYPES)).max(7).optional().describe('Which meals it suits (any of them).'),
+    cooking_type: z.array(z.enum(COOKING_TYPES)).max(2).optional().describe('Warm = za tepla, Cold = za studena.'),
+    difficulty: z.array(z.enum(DIFFICULTIES)).max(3).optional(),
+    time_min: z.number().int().min(0).max(1440).optional().describe('Preparation time, at least this many minutes.'),
+    time_max: z.number().int().min(0).max(1440).optional().describe('Preparation time, at most this many minutes.'),
+    kcal_min: z.number().min(0).max(5000).optional().describe('At least this many kcal PER PORTION.'),
+    kcal_max: z.number().min(0).max(5000).optional().describe('At most this many kcal PER PORTION.'),
+    order_by: z.enum(Object.keys(ORDER_FIELDS) as [keyof typeof ORDER_FIELDS, ...Array<keyof typeof ORDER_FIELDS>]).optional().describe('Order the results by this: newest, calories, protein, carbohydrates, fat, sugars, salt, fiber or time.'),
+    order_direction: z.enum(['asc', 'desc']).optional().describe('"desc" = highest first (for "most protein"). Default "asc" (lowest first, e.g. quickest), except for newest, which defaults to "desc".'),
+  };
+  const foodFilterShape = {
+    must_ingredients: foodIds('Only recipes that contain these foods.'),
+    pantry_ingredients: foodIds('The foods the user has at home (the site\'s "what I have at home" filter).'),
+    exclude_ingredients: foodIds('Leave out recipes that contain any of these foods.'),
+  };
+
   register(
     'search_recipes',
     {
       title: 'Search recipes',
       description:
-        'Search the public NaGram recipe catalogue by name (Czech; accents ignored). Each result carries nutrition per ONE portion, time and difficulty — useful for "find a dinner under 500 kcal with 35 g of protein". ' +
-        'Log one with log_recipe; read the ingredients and steps with get_recipe. Not the user\'s own saved meals (list_my_meals).',
-      inputSchema: z.object({ query: z.string().min(1), limit: z.number().int().min(1).max(30).optional().describe('Defaults to 10.') }),
+        'Search the public NaGram recipe catalogue by name (Czech; accents ignored), by the site\'s own filters, or both. Each result carries nutrition per ONE portion, time and difficulty — useful for "find a dinner under 500 kcal with 35 g of protein": ' +
+        'meal_types ["Dinner"], kcal_max 500, order_by "protein", order_direction "desc". Give a query or at least one filter; saved_filter applies one of the user\'s saved filters (list_recipe_filters) and anything given here wins over it. ' +
+        'total_matches counts all matches, offset pages through them. Log one with log_recipe; read the ingredients and steps with get_recipe. Not the user\'s own saved meals (list_my_meals).',
+      inputSchema: z.object({
+        query: z.string().min(1).optional().describe('Part of the recipe name.'),
+        ...filterShape,
+        ...foodFilterShape,
+        saved_filter: z.string().min(1).optional().describe('id or name of a saved filter (list_recipe_filters).'),
+        limit: z.number().int().min(1).max(30).optional().describe('Defaults to 10.'),
+        offset: z.number().int().min(0).optional(),
+      }),
       annotations: READ,
     },
-    guard('search_recipes', async ({ query, limit }) => {
-      const page = await nagram.searchRecipes(query, limit ?? 10);
+    guard('search_recipes', async ({ query, limit, offset, saved_filter, ...own }) => {
+      const given = Object.fromEntries(Object.entries(own).filter(([, v]) => v !== undefined)) as RecipeFilter;
+      const filter = saved_filter ? mergeFilters((await nagram.getRecipeFilter(saved_filter)).criteria, given) : given;
+      const page = await nagram.searchRecipes(query, limit ?? 10, { offset, filter });
       return json({ results: page.items.map(recipeOut), total_matches: page.total });
+    }),
+  );
+
+  const savedFilterOut = (f: { filter_id: string; name: string; criteria: RecipeFilter }) => ({ filter_id: f.filter_id, name: f.name, criteria: f.criteria });
+
+  register(
+    'list_recipe_filters',
+    {
+      title: 'List my saved recipe filters',
+      description: 'The recipe filters the user saved on the site ("Filtry"): a name and the criteria (diet, meals, calories, time, order...). Use one with search_recipes (saved_filter), or change it with save_recipe_filter.',
+      inputSchema: z.object({}),
+      annotations: READ,
+    },
+    guard('list_recipe_filters', async () => json({ filters: (await nagram.listRecipeFilters()).map(savedFilterOut) })),
+  );
+
+  register(
+    'save_recipe_filter',
+    {
+      title: 'Save a recipe filter',
+      description:
+        'Save a named recipe filter ("Filtry") that shows on the site too, or replace the criteria of an existing one with filter_id (the criteria given replace the old ones entirely; foods saved by the site stay). ' +
+        'Same criteria as search_recipes, but without foods, and the site\'s sliders apply: time 10-120 minutes, calories 50-850 kcal per portion (the end of a slider means no limit). A name used by another filter is refused. With filter_id and only a name, the filter is just renamed.',
+      inputSchema: z.object({
+        name: z.string().min(1).max(60).optional().describe('Required for a new filter; with filter_id it renames.'),
+        filter_id: z.string().min(1).optional().describe('Replace this filter instead of creating one (list_recipe_filters).'),
+        ...filterShape,
+      }),
+      annotations: OVERWRITE,
+    },
+    guard('save_recipe_filter', async ({ name, filter_id, ...criteria }) => {
+      const saved = await nagram.saveRecipeFilter({ name, filterId: filter_id, criteria: Object.fromEntries(Object.entries(criteria).filter(([, v]) => v !== undefined)) as RecipeFilter });
+      return json({ saved: savedFilterOut(saved) });
+    }),
+  );
+
+  register(
+    'delete_recipe_filter',
+    {
+      title: 'Delete a saved recipe filter',
+      description: 'Delete one saved recipe filter (id or exact name from list_recipe_filters). Recipes are not touched. Confirm with the user first.',
+      inputSchema: z.object({ filter: z.string().min(1).describe('filter_id or name.') }),
+      annotations: OVERWRITE,
+    },
+    guard('delete_recipe_filter', async ({ filter }) => json({ deleted: savedFilterOut(await nagram.deleteRecipeFilter(filter)) })),
+  );
+
+  register(
+    'list_modified_recipes',
+    {
+      title: 'List my modified recipes',
+      description: 'The catalogue recipes the user saved a modified version of ("Modifikované recepty"), newest first, with nutrition per portion and the slug of the original (get_recipe). Read-only: modifications are made on the site.',
+      inputSchema: z.object({ limit: z.number().int().min(1).max(50).optional().describe('Defaults to 20.'), offset: z.number().int().min(0).optional() }),
+      annotations: READ,
+    },
+    guard('list_modified_recipes', async ({ limit, offset }) => {
+      const page = await nagram.listModifiedRecipes(limit ?? 20, offset ?? 0);
+      return json({ results: page.items.map(r => ({ ...recipeOut(r), original_recipe_slug: r.original_slug })), total: page.total });
     }),
   );
 
