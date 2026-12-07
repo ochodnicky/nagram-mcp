@@ -558,10 +558,11 @@ export class NagramClient {
   async createOwnFood(input: OwnFoodInput): Promise<{ food: Food; reused: boolean }> {
     const name = input.name.trim();
     if (name === '') throw new NagramError('Give the food a name.');
+    // The site refuses more than one decimal place in any figure (HTTP 400), so the figures are rounded to 0.1 first.
+    const r1 = (v: number | null | undefined): number | null => (v === null || v === undefined ? null : Math.round(v * 10) / 10);
     const existing = await this.listOwnFoods(name, 50, 0);
     // The site stores and returns figures rounded to one decimal, so compare in that form; fields the
     // caller did not give count as "unknown" on both sides.
-    const r1 = (v: number | null | undefined): number | null => (v === null || v === undefined ? null : Math.round(v * 10) / 10);
     const same = existing.items.find(
       f =>
         normalizeText(f.name) === normalizeText(name) &&
@@ -583,19 +584,19 @@ export class NagramClient {
         name,
         weight_units: UNIT_TO_SITE[input.unit],
         package_size: input.package_size ?? null,
-        portion_size: input.portion_size ?? null,
+        portion_size: r1(input.portion_size),
         amount: input.unit === 'piece' ? 1 : 100,
         from_source: 'user',
         barcodes: [],
-        calories: input.kcal,
-        protein: input.protein,
-        carbohydrates: input.carbohydrates,
-        fat: input.fat,
+        calories: r1(input.kcal),
+        protein: r1(input.protein),
+        carbohydrates: r1(input.carbohydrates),
+        fat: r1(input.fat),
         // The site refuses an unknown fibre value but accepts unknown sugars, saturated fat and salt.
-        fiber: input.fiber ?? 0,
-        sugars: input.sugars ?? null,
-        saturated_fats: input.saturated_fat ?? null,
-        salt: input.salt ?? null,
+        fiber: r1(input.fiber) ?? 0,
+        sugars: r1(input.sugars),
+        saturated_fats: r1(input.saturated_fat),
+        salt: r1(input.salt),
       },
     });
     const food = isRecord(json) ? parseFood(json) : null;

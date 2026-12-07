@@ -322,7 +322,7 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
   const ownFoodShape = {
     name: z.string().min(1).max(120).describe('Name of the food or dish.'),
     unit: z.enum(['g', 'ml', 'piece']).describe('What the food is measured in. The nutrition below is per 100 g, per 100 ml or per 1 piece accordingly.'),
-    kcal: z.number().min(0).max(2000).describe('Energy in kcal per 100 g / 100 ml / 1 piece.'),
+    kcal: z.number().min(0).max(2000).describe('Energy in kcal per 100 g / 100 ml / 1 piece. All figures are rounded to one decimal place (the site accepts no more), so more decimals are fine to pass.'),
     protein: z.number().min(0).max(1000).describe('Protein, grams.'),
     carbohydrates: z.number().min(0).max(1000).describe('Carbohydrates, grams.'),
     fat: z.number().min(0).max(1000).describe('Fat, grams.'),

@@ -339,6 +339,9 @@ export class FakeSite {
     }
     if (path === '/user/toggle_favorite_ingredient') return json(null, 204);
     if (path === '/ingredient' && method === 'POST') {
+      // The real site refuses more than one decimal place.
+      const tooPrecise = ['calories', 'protein', 'carbohydrates', 'fat', 'fiber', 'sugars', 'saturated_fats', 'salt', 'portion_size'].filter(k => typeof body[k] === 'number' && Math.round((body[k] as number) * 10) / 10 !== body[k]);
+      if (tooPrecise.length) return json(Object.fromEntries(tooPrecise.map(k => [k, [{ message: 'Ensure that there are no more than 1 decimal places.', code: 'max_decimal_places' }]])), 400);
       const g = nextId();
       const food = { guid: g, name: body['name'], calories: String(body['calories']), weight_units: body['weight_units'], amount: String(body['amount']), status: 'Pending', package_size: body['package_size'], portion_size: body['portion_size'], macro_specification: null, protein: String(body['protein']), carbohydrates: String(body['carbohydrates']), fat: String(body['fat']), fiber: String(body['fiber']), sugars: body['sugars'], saturated_fats: body['saturated_fats'], salt: body['salt'], sub_food_category: uuid(52), is_own: true };
       this.foods[g] = food;

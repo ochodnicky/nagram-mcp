@@ -483,6 +483,17 @@ test('small values survive: 0.04 g of salt is neither rounded to 0 nor dropped f
   assert.equal(one.entry.nutrients.salt, 0.04);
 });
 
+test('own food figures with more than one decimal are rounded to 0.1, because the site refuses them', async () => {
+  const c = site.client();
+  const { food } = await c.createOwnFood({ name: 'Domácí pizza', unit: 'g', kcal: 194.5, protein: 11.99, carbohydrates: 20.74, fat: 6.74, fiber: 1.43, sugars: 3.82, saturated_fat: 3.47, salt: 0.7, portion_size: 311 });
+  assert.equal(food.nutrients.protein, 12);
+  assert.equal(food.nutrients.fat, 6.7);
+  assert.equal(food.nutrients.saturated_fat, 3.5);
+  const posted = site.bodies.find(b => b.path === '/ingredient')!.body as Record<string, unknown>;
+  assert.equal(posted['carbohydrates'], 20.7);
+  assert.equal(posted['salt'], 0.7);
+});
+
 test('an identical own food is reused even when the figures have more decimals than the site keeps', async () => {
   const c = site.client();
   const input = { name: 'Doma', unit: 'g' as const, kcal: 150.04, protein: 3.25, carbohydrates: 20, fat: 5, salt: 0.04 };
