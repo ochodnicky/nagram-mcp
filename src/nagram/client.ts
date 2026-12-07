@@ -1,0 +1,1235 @@
+/**
+ * Client for nagram.cz.
+ *
+ * There is no public API: the endpoints below are the ones the site's own web
+ * app calls (https://nagram.cz/api, JSON over HTTPS, JWT bearer tokens). They
+ * can change without notice; scripts/smoke.mjs re-checks them against a live
+ * account.
+ *
+ * Behaviour the site's own web app implements in the browser and this client
+ * therefore has to reproduce:
+ *  - Items live inside meals, so logging a food means finding or creating the
+ *    meal slot first; the last item leaving a meal deletes the meal.
+ *  - Drinks are mirrored by a water log (`water_intake`) keyed by the diary
+ *    line; the browser creates, updates and deletes it, the API does not.
+ *  - Copying a whole day REPLACES the target day.
+ *
+ * The site throttles bursts (HTTP 429 "Expected available in N seconds"), so
+ * every request goes through one queue with a minimum spacing and a back-off.
+ */
+
+import {
+  isFatal,
+  currentCallContext,
+  isRecord,
+  num,
+  NagramAuthError,
+  NagramError,
+  NagramThrottledError,
+  NagramTimeoutError,
+  normalizeText,
+  outsideCallContext,
+  assertCalendarDate,
+  enumerateDays,
+  monthsBetween,
+  todayPrague,
+  daysBetween,
+} from './util.js';
+import {
+  parseBody,
+  parseDay,
+  parseFood,
+  parseFoodEntry,
+  parseGoals,
+  parseMeal,
+  parseRecipe,
+  parseRecipeEntry,
+  parseRecipeSummary,
+  parseSavedMeal,
+  parseStats,
+  parseWaterLog,
+} from './parse.js';
+import { kcalToKj, kjToKcal } from './nutrition.js';
+import {
+  type BodyInput,
+  type BodyRecord,
+  type DayOutcome,
+  type DiaryDay,
+  type DiaryEntry,
+  type Food,
+  type FoodUnit,
+  type Goals,
+  type MealType,
+  type Recipe,
+  type RecipeSummary,
+  type SavedMeal,
+  type StatsDay,
+  type WaterLog,
+  UNIT_TO_SITE,
+} from './types.js';
+
+export * from './util.js';
+export * from './types.js';
+
+const BASE = 'https://nagram.cz/api';
+const UA = 'Mozilla/5.0 (compatible; nagram-mcp)';
+
+export const REQUEST_TIMEOUT_MS = 20_000;
+/** Longest span the per-day tools read; every day is one request to the site. */
+export const MAX_RANGE_DAYS = 14;
+export const MAX_RANKING_DAYS = 31;
+export const MAX_EXPORT_DAYS = 31;
+export const MAX_STATS_DAYS = 90;
+export const MAX_BODY_DAYS = 366;
+
+/**
+ * Food categories the site treats as drinks: logging one also writes a water
+ * log. These are the `drinksGuids` of the web app's public runtime config.
+ */
+export const DRINK_CATEGORIES: ReadonlySet<string> = new Set(['8f04ee03-2dc9-4108-bc24-f0890d71c344', '617208d8-be65-4b1b-b2ff-d1db14b7c22b']);
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const EAN = /^\d{8}(\d{4,6})?$/;
+
+export interface NagramCredentials {
+  email: string;
+  password: string;
+  /** Per-request time limit in milliseconds. Defaults to REQUEST_TIMEOUT_MS. */
+  requestTimeoutMs?: number;
+  /** Minimum gap between two requests to the site. Defaults to 150 ms; tests use 0. */
+  minIntervalMs?: number;
+  /** Longest single wait for a 429 before giving up. Defaults to 65 s (the site's window is 60 s). */
+  maxThrottleWaitMs?: number;
+  /**
+   * Requests per rolling minute this client allows itself. The site refuses more
+   * than 60 per minute per account (HTTP 429), so the default leaves headroom: 52.
+   * 0 disables the limiter (tests).
+   */
+  maxRequestsPerMinute?: number;
+  /** Length of the limiter's window in milliseconds. Defaults to 60 s; tests shorten it. */
+  rateWindowMs?: number;
+}
+
+interface Tokens {
+  access: string;
+  refresh: string;
+}
+
+interface Reply {
+  status: number;
+  text: string;
+  headers: Headers;
+}
+
+/** Waits `ms`; a cancelled call ends the wait with a NagramTimeoutError (so loops over many requests stop, see isFatal). */
+const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
+  new Promise((resolve, reject) => {
+    const cancelled = () => new NagramTimeoutError('The call was cancelled. Nothing further was sent.', { cause: signal?.reason });
+    if (signal?.aborted) return reject(cancelled());
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(t);
+        reject(cancelled());
+      },
+      { once: true },
+    );
+  });
+
+function jwtPayload(token: string): Record<string, unknown> | null {
+  const part = token.split('.')[1];
+  if (!part) return null;
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** True when the token is missing an expiry, expired, or expires within `marginSeconds`. */
+function expiresSoon(token: string, marginSeconds = 60): boolean {
+  const exp = num(jwtPayload(token)?.['exp']);
+  return exp === null || exp * 1000 < Date.now() + marginSeconds * 1000;
+}
+
+/** The messages in an error body, whatever shape the site used ({message}, {detail}, [{message}], {field: [{message}]}). */
+export function describeError(text: string): string {
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return text.slice(0, 160).trim();
+  }
+  const messages: string[] = [];
+  const walk = (value: unknown, field?: string): void => {
+    if (typeof value === 'string') messages.push(field ? `${field}: ${value}` : value);
+    else if (Array.isArray(value)) value.forEach(v => walk(v, field));
+    else if (isRecord(value)) {
+      if (typeof value['message'] === 'string') walk(value['message'], field);
+      else if (typeof value['detail'] === 'string') walk(value['detail'], field);
+      else for (const [k, v] of Object.entries(value)) walk(v, k);
+    }
+  };
+  walk(body);
+  return messages.slice(0, 4).join('; ') || text.slice(0, 160).trim();
+}
+
+/** Seconds the site asks us to wait after a 429, from the header or the "Expected available in N seconds" message. */
+function throttleWaitMs(reply: Reply): number | null {
+  const header = num(reply.headers.get('retry-after'));
+  if (header !== null) return Math.ceil(header * 1000);
+  const m = /available in (\d+(?:\.\d+)?) second/i.exec(reply.text);
+  return m ? Math.ceil(Number(m[1]) * 1000) + 300 : null;
+}
+
+export interface EntryContext {
+  day: DiaryDay;
+  mealId: string;
+  mealType: string;
+  entry: DiaryEntry;
+  mealEntryCount: number;
+}
+
+export interface LogResult {
+  date: string;
+  meal_type: string;
+  meal_id: string;
+  created_meal: boolean;
+  entry: DiaryEntry;
+  /** Set when the drink's water log could not be written; the diary line itself was saved. */
+  warnings: string[];
+}
+
+export interface OwnFoodInput {
+  name: string;
+  unit: FoodUnit;
+  kcal: number;
+  protein: number;
+  carbohydrates: number;
+  fat: number;
+  fiber?: number | null;
+  sugars?: number | null;
+  saturated_fat?: number | null;
+  salt?: number | null;
+  portion_size?: number | null;
+  package_size?: number | null;
+}
+
+export interface GoalsInput {
+  kcal?: number;
+  kilojoules?: number;
+  protein?: number;
+  carbohydrates?: number;
+  fat?: number;
+  fiber?: number;
+  sugars?: number;
+  saturated_fat?: number;
+  salt?: number;
+}
+
+export interface Page<T> {
+  items: T[];
+  total: number;
+}
+
+export class NagramClient {
+  private tokens: Tokens | null = null;
+  private userGuid: string | null = null;
+  private authInFlight: Promise<void> | null = null;
+  private queue: Promise<unknown> = Promise.resolve();
+  private lastRequestAt = 0;
+  /** Start times of the requests made in the last minute, for the rolling-window limiter. */
+  private readonly recent: number[] = [];
+
+  // Past days rarely change, so reads of them are kept for a few minutes (the site allows only 60
+  // requests a minute). Today and later days are never cached, every write clears the lot, and the
+  // reads that verify a write bypass the cache, so a stale answer can never pass for confirmation.
+  private static readonly CACHE_TTL_MS = 5 * 60_000;
+  private readonly dayCache = new Map<string, { at: number; day: DiaryDay }>();
+  /** Bumped by every write; a read that started before one must not populate the cache (it may predate the write). */
+  private generation = 0;
+  /** Multi-step writes (find the meal, create it, add the line, mirror the water) run one at a time. */
+  private writeChain: Promise<unknown> = Promise.resolve();
+
+  constructor(private readonly credentials: NagramCredentials) {
+    // Two overlapping tool calls must not both decide "this day has no Lunch yet" and create two blocks,
+    // or roll back a block the other one has just filled. So the multi-step writes are serialised.
+    for (const name of ['logFood', 'logRecipe', 'updateEntry', 'deleteEntry', 'deleteDay', 'copyMeal', 'copyDay', 'logSavedMeal'] as const) {
+      const original = this[name].bind(this) as (...args: unknown[]) => Promise<unknown>;
+      (this as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => this.exclusive(() => original(...args));
+    }
+  }
+
+  private exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.writeChain.then(fn, fn);
+    this.writeChain = run.catch(() => undefined);
+    return run;
+  }
+
+  // ================================================================= transport
+
+  /** Runs `fn` after every earlier request, with at least `minIntervalMs` since the last one finished. */
+  private schedule<T>(fn: () => Promise<T>): Promise<T> {
+    const gap = this.credentials.minIntervalMs ?? 150;
+    const run = this.queue.then(async () => {
+      const wait = this.lastRequestAt + gap - Date.now();
+      if (wait > 0) await sleep(wait);
+      try {
+        return await fn();
+      } finally {
+        this.lastRequestAt = Date.now();
+      }
+    });
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  /** Waits until sending one more request keeps us under the site's per-minute limit. */
+  private async admit(signal?: AbortSignal): Promise<void> {
+    const limit = this.credentials.maxRequestsPerMinute ?? 52;
+    const window = this.credentials.rateWindowMs ?? 60_000;
+    if (limit <= 0) return;
+    for (;;) {
+      const now = Date.now();
+      while (this.recent.length > 0 && (this.recent[0] as number) <= now - window) this.recent.shift();
+      if (this.recent.length < limit) break;
+      await sleep((this.recent[0] as number) + window - now + 50, signal);
+    }
+    this.recent.push(Date.now());
+  }
+
+  /** One HTTP exchange, inside the queue, with the 429 back-off. Never throws for an HTTP status. */
+  private http(path: string, init: { method?: string; body?: unknown; token?: string | null; login?: boolean } = {}): Promise<Reply> {
+    const timeoutMs = this.credentials.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
+    const maxWait = this.credentials.maxThrottleWaitMs ?? 65_000;
+    const context = currentCallContext();
+    const caller = context?.signal;
+    const method = init.method ?? 'GET';
+
+    return this.schedule(async () => {
+      for (let attempt = 0; ; attempt++) {
+        await this.admit(caller);
+        const signal = caller ? AbortSignal.any([caller, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+        const headers: Record<string, string> = { 'User-Agent': UA, Accept: 'application/json' };
+        if (init.token) headers['Authorization'] = `Bearer ${init.token}`;
+        if (init.body !== undefined) headers['Content-Type'] = 'application/json';
+        let reply: Reply;
+        try {
+          const response = await fetch(BASE + path, {
+            method,
+            headers,
+            body: init.body === undefined ? undefined : JSON.stringify(init.body),
+            redirect: 'manual',
+            signal,
+          });
+          reply = { status: response.status, text: await response.text(), headers: response.headers };
+        } catch (error) {
+          if (signal.aborted) {
+            const reason = caller?.aborted ? 'the call was cancelled' : `the site did not answer within ${Math.round(timeoutMs / 1000)} s`;
+            const where = path.split('?')[0];
+            throw new NagramTimeoutError(
+              init.login
+                ? `Logging in to nagram.cz failed: ${reason}. Nothing was changed; try again later.`
+                : context?.readOnly
+                ? `${where}: ${reason}. Nothing was changed; try again later or with a shorter date range.`
+                : `${where}: ${reason}. If this was a change, it may or may not have been saved — check (for example with get_day) before trying again.`,
+              { cause: error },
+            );
+          }
+          throw error;
+        }
+        if (reply.status !== 429) return reply;
+        const wait = throttleWaitMs(reply) ?? 10_000;
+        if (attempt >= 2 || wait > maxWait) {
+          throw new NagramThrottledError(
+            `nagram.cz is rate-limiting requests (HTTP 429, retry in about ${Math.ceil(wait / 1000)} s). Wait a minute and try again, or ask for a shorter date range.`,
+          );
+        }
+        await sleep(wait, caller);
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------- authentication
+
+  /** Logs in, or refreshes the access token; concurrent callers share one attempt. */
+  private authenticate(): Promise<void> {
+    if (this.authInFlight) return this.authInFlight;
+    // Shared by every concurrent call, so no single caller's cancel may abort it.
+    this.authInFlight = outsideCallContext(async () => {
+      try {
+        const refresh = this.tokens?.refresh;
+        if (refresh && !expiresSoon(refresh, 0)) {
+          const reply = await this.http('/refresh_token', { method: 'POST', body: { refresh }, login: true });
+          if (reply.status === 200 && this.takeTokens(reply.text)) return;
+        }
+        this.tokens = null;
+        const reply = await this.http('/login', {
+          method: 'POST',
+          body: { email: this.credentials.email, password: this.credentials.password },
+          login: true,
+        });
+        if (reply.status === 200 && this.takeTokens(reply.text)) return;
+        const detail = describeError(reply.text);
+        if (/NO_ACTIVE_ACCOUNT|No active account/i.test(reply.text)) {
+          throw new NagramAuthError(
+            'Login to nagram.cz was refused: wrong e-mail or password. An account created with Google or Apple sign-in has no password until you set one (nagram.cz → "Zapomenuté heslo").',
+          );
+        }
+        if (/REGISTRATION_NOT_FINISHED/i.test(reply.text)) {
+          throw new NagramAuthError('Login to nagram.cz failed: the registration is not finished (verify the e-mail address first).');
+        }
+        throw new NagramAuthError(`Login to nagram.cz failed (HTTP ${reply.status}): ${detail}`);
+      } catch (error) {
+        if (error instanceof NagramAuthError || error instanceof NagramTimeoutError || error instanceof NagramThrottledError) throw error;
+        throw new NagramAuthError(error instanceof Error ? error.message : String(error), { cause: error });
+      }
+    }).finally(() => {
+      this.authInFlight = null;
+    });
+    return this.authInFlight;
+  }
+
+  private takeTokens(text: string): boolean {
+    try {
+      const body: unknown = JSON.parse(text);
+      if (!isRecord(body) || typeof body['access'] !== 'string') return false;
+      // A refresh answers with a rotated refresh token; keep the old one only if none came back.
+      const refresh = typeof body['refresh'] === 'string' ? body['refresh'] : this.tokens?.refresh;
+      if (!refresh) return false;
+      this.tokens = { access: body['access'], refresh };
+      const guid = jwtPayload(body['access'])?.['user_guid'];
+      if (typeof guid === 'string') this.userGuid = guid;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async accessToken(): Promise<string> {
+    if (!this.tokens || expiresSoon(this.tokens.access)) await this.authenticate();
+    if (!this.tokens) throw new NagramAuthError('Not logged in to nagram.cz.');
+    return this.tokens.access;
+  }
+
+  private async me(): Promise<string> {
+    await this.accessToken();
+    if (!this.userGuid) throw new NagramAuthError('The site did not say which account is logged in.');
+    return this.userGuid;
+  }
+
+  /**
+   * An authenticated request. Returns the status and parsed JSON (null for an
+   * empty body) instead of throwing, so callers can treat 404 as "empty".
+   * Anything else that is not 2xx is turned into an error by `ok`.
+   */
+  private async send(path: string, init: { method?: string; body?: unknown } = {}): Promise<{ status: number; json: unknown; text: string }> {
+    let token = await this.accessToken();
+    let reply = await this.http(path, { ...init, token });
+    if (reply.status === 401) {
+      // The token was rejected (revoked, or clock skew): get a new one once. If another call
+      // already replaced it while this request was in flight, retry on that instead.
+      if (this.tokens?.access === token) {
+        this.tokens = null;
+        await this.authenticate();
+      } else await this.authInFlight;
+      token = await this.accessToken();
+      reply = await this.http(path, { ...init, token });
+      if (reply.status === 401) throw new NagramAuthError(`${path.split('?')[0]}: still unauthenticated after logging in again.`);
+    }
+    let json: unknown = null;
+    if (reply.text.trim() !== '') {
+      try {
+        json = JSON.parse(reply.text);
+      } catch {
+        if (reply.status >= 200 && reply.status < 300) throw new NagramError(`${path.split('?')[0]}: expected JSON, got ${reply.text.slice(0, 120)}`);
+      }
+    }
+    return { status: reply.status, json, text: reply.text };
+  }
+
+  /** Like `send`, but any non-2xx status becomes an error (except those in `allow`). */
+  private async ok(path: string, init: { method?: string; body?: unknown } = {}, allow: number[] = []): Promise<{ status: number; json: unknown }> {
+    // Anything but a read may change a day: forget the cached past days (even if the request fails, it may have landed).
+    if (init.method && init.method !== 'GET') {
+      this.dayCache.clear();
+      this.generation += 1;
+    }
+    const r = await this.send(path, init);
+    if ((r.status >= 200 && r.status < 300) || allow.includes(r.status)) return r;
+    const where = path.split('?')[0];
+    if (r.status === 403) {
+      throw new NagramError(`${where}: not permitted (HTTP 403). This usually means the feature needs a NaGram Premium subscription.`);
+    }
+    throw new NagramError(`${where}: HTTP ${r.status} — ${describeError(r.text) || 'no details'}`);
+  }
+
+  private async list(path: string): Promise<{ results: Array<Record<string, unknown>>; count: number }> {
+    const { json } = await this.ok(path);
+    if (!isRecord(json) || !Array.isArray(json['results'])) throw new NagramError(`${path.split('?')[0]}: expected a list of results`);
+    const results = json['results'].filter(isRecord);
+    return { results, count: num(json['count']) ?? results.length };
+  }
+
+  // ================================================================= foods
+
+  /** Full-text search of the food database (accent- and case-insensitive); a barcode resolves to the product. */
+  async searchFoods(query: string, limit = 10): Promise<Page<Food>> {
+    const q = query.trim();
+    if (EAN.test(q)) {
+      const found = await this.findByBarcode(q);
+      return { items: found.slice(0, limit), total: found.length };
+    }
+    const normalised = normalizeText(q);
+    if (normalised === '') throw new NagramError('Give a food name to search for.');
+    // The site ignores limit/offset here and returns up to 30 hits; we cut the list ourselves.
+    const { results, count } = await this.list(`/ingredient?search=${encodeURIComponent(normalised)}`);
+    return { items: dedupe(results.map(parseFood)).slice(0, limit), total: count };
+  }
+
+  async findByBarcode(ean: string): Promise<Food[]> {
+    if (!EAN.test(ean)) throw new NagramError('A barcode is 8, 12, 13 or 14 digits.');
+    const r = await this.ok(`/ingredient_short/${ean}/all`, {}, [404]);
+    if (r.status === 404 || !Array.isArray(r.json)) return [];
+    return dedupe(r.json.filter(isRecord).map(parseFood));
+  }
+
+  /** One food by id (a catalogue food or one of the user's own). */
+  async getFood(foodId: string): Promise<Food> {
+    assertUuid(foodId, 'food_id');
+    const { results } = await this.list(`/ingredient?guid=${foodId}&limit=1`);
+    const food = results.map(parseFood).find((f): f is Food => f !== null && f.food_id === foodId);
+    if (!food) throw new NagramError(`Unknown food id ${foodId}. Get ids from search_food or list_my_foods.`);
+    return food;
+  }
+
+  async listFavoriteFoods(query: string | undefined, limit: number, offset: number): Promise<Page<Food>> {
+    // The favourites list cannot be searched on the site, so it is read whole (it is short) and filtered here.
+    const all: Food[] = [];
+    let total = 0;
+    for (let page = 0; page < 10; page++) {
+      const { results, count } = await this.list(`/favorite_ingredients?limit=100&offset=${page * 100}`);
+      total = count;
+      all.push(...results.map(parseFood).filter((f): f is Food => f !== null));
+      if (all.length >= count || results.length === 0) break;
+    }
+    const q = query ? normalizeText(query) : '';
+    const hits = q ? all.filter(f => normalizeText(f.name).includes(q)) : all;
+    return { items: hits.slice(offset, offset + limit), total: hits.length };
+  }
+
+  async listOwnFoods(query: string | undefined, limit: number, offset: number): Promise<Page<Food>> {
+    const q = query ? `&search=${encodeURIComponent(normalizeText(query))}` : '';
+    // The site refuses a page larger than about 25 ("You cannot override the limit"), so read it in pages.
+    const items: Food[] = [];
+    let total = 0;
+    let fetched = 0;
+    while (items.length < limit) {
+      const size = Math.min(25, limit - items.length);
+      const { results, count } = await this.list(`/ingredient/personal?limit=${size}&offset=${offset + fetched}${q}`);
+      total = count;
+      fetched += results.length;
+      items.push(...results.map(parseFood).filter((f): f is Food => f !== null).map(f => ({ ...f, is_own: true })));
+      if (results.length < size || offset + fetched >= count) break;
+    }
+    return { items, total };
+  }
+
+  /** Foods and recipes the user logged most recently, newest first. */
+  async listRecentFoods(limit: number, offset: number): Promise<Page<Food>> {
+    const { results, count } = await this.list(`/last_added_all?offset=${offset}`);
+    // The list mixes foods and recipes; recipes carry `calories_in_total` and are left to list_my_recipes.
+    const foods = results.filter(r => !('calories_in_total' in r)).map(parseFood).filter((f): f is Food => f !== null);
+    return { items: foods.slice(0, limit), total: count };
+  }
+
+  async setFavoriteFood(foodId: string, favorite: boolean): Promise<void> {
+    assertUuid(foodId, 'food_id');
+    await this.ok('/user/toggle_favorite_ingredient', { method: 'POST', body: { ingredient: foodId, add: favorite } });
+  }
+
+  /**
+   * Creates one of the user's own foods. Nutrition is per 100 g / 100 ml / 1 piece.
+   * It is stored on the site (visible to this account only, status "Pending"), so
+   * an existing own food with the same name and the same figures is reused.
+   */
+  async createOwnFood(input: OwnFoodInput): Promise<{ food: Food; reused: boolean }> {
+    const name = input.name.trim();
+    if (name === '') throw new NagramError('Give the food a name.');
+    const existing = await this.listOwnFoods(name, 50, 0);
+    // The site stores and returns figures rounded to one decimal, so compare in that form; fields the
+    // caller did not give count as "unknown" on both sides.
+    const r1 = (v: number | null | undefined): number | null => (v === null || v === undefined ? null : Math.round(v * 10) / 10);
+    const same = existing.items.find(
+      f =>
+        normalizeText(f.name) === normalizeText(name) &&
+        f.unit === input.unit &&
+        r1(f.nutrients.kcal) === r1(input.kcal) &&
+        r1(f.nutrients.protein) === r1(input.protein) &&
+        r1(f.nutrients.carbohydrates) === r1(input.carbohydrates) &&
+        r1(f.nutrients.fat) === r1(input.fat) &&
+        (r1(f.nutrients.fiber) ?? 0) === (r1(input.fiber) ?? 0) &&
+        r1(f.nutrients.sugars) === r1(input.sugars) &&
+        r1(f.nutrients.saturated_fat) === r1(input.saturated_fat) &&
+        r1(f.nutrients.salt) === r1(input.salt) &&
+        r1(f.portion_size) === r1(input.portion_size),
+    );
+    if (same) return { food: same, reused: true };
+    const { json } = await this.ok('/ingredient', {
+      method: 'POST',
+      body: {
+        name,
+        weight_units: UNIT_TO_SITE[input.unit],
+        package_size: input.package_size ?? null,
+        portion_size: input.portion_size ?? null,
+        amount: input.unit === 'piece' ? 1 : 100,
+        from_source: 'user',
+        barcodes: [],
+        calories: input.kcal,
+        protein: input.protein,
+        carbohydrates: input.carbohydrates,
+        fat: input.fat,
+        // The site refuses an unknown fibre value but accepts unknown sugars, saturated fat and salt.
+        fiber: input.fiber ?? 0,
+        sugars: input.sugars ?? null,
+        saturated_fats: input.saturated_fat ?? null,
+        salt: input.salt ?? null,
+      },
+    });
+    const food = isRecord(json) ? parseFood(json) : null;
+    if (!food) throw new NagramError('The site created the food but sent no usable answer; find it with list_my_foods (source "own").');
+    return { food: { ...food, is_own: true }, reused: false };
+  }
+
+  /**
+   * Deletes one of the user's own foods. Not exposed as a tool (the site may drop
+   * diary lines that use it); the live smoke script uses it to clean up after itself.
+   */
+  async deleteOwnFood(foodId: string): Promise<void> {
+    assertUuid(foodId, 'food_id');
+    // The detail route answers only for the account's own foods; a catalogue food is a 404.
+    const detail = await this.ok(`/ingredient/${foodId}`, {}, [404]);
+    if (detail.status === 404) throw new NagramError('Only your own foods can be deleted.');
+    await this.ok(`/ingredient/${foodId}`, { method: 'DELETE' });
+  }
+
+  // ================================================================= recipes
+
+  async searchRecipes(query: string, limit = 10): Promise<Page<RecipeSummary>> {
+    const normalised = normalizeText(query);
+    if (normalised === '') throw new NagramError('Give a recipe name to search for.');
+    const { results, count } = await this.list(`/recipe?search=${encodeURIComponent(normalised)}&limit=${limit}&status=Approved`);
+    return { items: results.map(parseRecipeSummary).filter((r): r is RecipeSummary => r !== null).slice(0, limit), total: count };
+  }
+
+  async listFavoriteRecipes(limit: number, offset: number): Promise<Page<RecipeSummary>> {
+    const { results, count } = await this.list(`/recipe/favorites?limit=${limit}&offset=${offset}`);
+    return { items: results.map(parseRecipeSummary).filter((r): r is RecipeSummary => r !== null), total: count };
+  }
+
+  /** A recipe by id or slug. */
+  async getRecipe(idOrSlug: string): Promise<Recipe> {
+    const key = idOrSlug.trim();
+    if (!UUID.test(key) && !/^[a-z0-9-]+$/.test(key)) throw new NagramError('A recipe is identified by its id or its slug (as returned by search_recipes).');
+    const r = await this.ok(`/recipe/${encodeURIComponent(key)}`, {}, [404]);
+    const recipe = r.status === 200 && isRecord(r.json) ? parseRecipe(r.json) : null;
+    if (!recipe) throw new NagramError(`Unknown recipe "${key}". Get ids and slugs from search_recipes.`);
+    return recipe;
+  }
+
+  async setFavoriteRecipe(recipeId: string, favorite: boolean): Promise<void> {
+    assertUuid(recipeId, 'recipe_id');
+    // The answer is the whole user record (e-mail included); it is deliberately dropped.
+    await this.ok(`/user/${await this.me()}/favorites`, { method: 'POST', body: { favorites: [recipeId], add: favorite } });
+  }
+
+  // ================================================================= diary: reading
+
+  /**
+   * One day. An empty day is a normal answer (the site sends 404 with a stub).
+   * `fresh` skips the cache of past days; reads that confirm a write use it.
+   */
+  async getDay(date: string, options: { fresh?: boolean } = {}): Promise<DiaryDay> {
+    assertCalendarDate(date);
+    const cacheable = date < todayPrague();
+    if (cacheable && !options.fresh) {
+      const hit = this.dayCache.get(date);
+      if (hit && Date.now() - hit.at < NagramClient.CACHE_TTL_MS) return hit.day;
+    }
+    const generation = this.generation;
+    const r = await this.ok(`/meal_day/${date}`, {}, [404]);
+    const day = parseDay(date, r.json, r.status === 200);
+    if (cacheable && generation === this.generation) this.dayCache.set(date, { at: Date.now(), day });
+    return day;
+  }
+
+  /**
+   * A day with its goals filled in: an empty day has none of its own (the site's stub carries no
+   * goals), so the account's default goals - what a new day starts from - stand in for it.
+   */
+  async getDayWithGoals(date: string): Promise<{ day: DiaryDay; goals_source: 'day' | 'default' | 'none' }> {
+    const day = await this.getDay(date);
+    if (day.goals) return { day, goals_source: 'day' };
+    const { default_goals } = await this.getProfileGoals();
+    return { day: { ...day, goals: default_goals }, goals_source: default_goals ? 'default' : 'none' };
+  }
+
+  /** Days of a range that have at least one meal, from the site's month listing (one request per month). */
+  async listFilledDays(from: string, to: string): Promise<Set<string>> {
+    const filled = new Set<string>();
+    for (const { year, month } of monthsBetween(from, to)) {
+      const { results } = await this.list(`/meal_day?meals=true&year=${year}&month=${month}`);
+      for (const r of results) {
+        const date = typeof r['date'] === 'string' ? r['date'] : null;
+        if (date && date >= from && date <= to && Array.isArray(r['meals']) && r['meals'].length > 0) filled.add(date);
+      }
+    }
+    return filled;
+  }
+
+  /**
+   * Every day from `from` to `to`, both included, one outcome per day. Only days
+   * the month listing reports as filled are fetched, so a long range of mostly
+   * empty days costs few requests. One failed day does not lose the others;
+   * a login or timeout failure stops the whole range.
+   */
+  async getDays(from: string, to: string, maxDays = MAX_RANGE_DAYS): Promise<DayOutcome[]> {
+    assertCalendarDate(from);
+    assertCalendarDate(to);
+    assertRange(from, to, maxDays);
+    const filled = await this.listFilledDays(from, to);
+    const outcomes: DayOutcome[] = [];
+    for (const date of enumerateDays(from, to)) {
+      if (!filled.has(date)) {
+        outcomes.push({ date, status: 'empty' });
+        continue;
+      }
+      try {
+        const day = await this.getDay(date);
+        outcomes.push(day.meals.some(m => m.entries.length > 0) ? { date, status: 'filled', day } : { date, status: 'empty' });
+      } catch (error) {
+        if (isFatal(error)) throw error;
+        outcomes.push({ date, status: 'error', error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return outcomes;
+  }
+
+  /** The site's own daily totals for up to 90 days up to and including `to` (Premium). */
+  async getStats(days: number, to: string): Promise<{ days: StatsDay[]; weights: Array<{ date: string; kg: number }> }> {
+    assertCalendarDate(to);
+    if (!Number.isInteger(days) || days < 1 || days > MAX_STATS_DAYS) throw new NagramError(`days must be 1–${MAX_STATS_DAYS}.`);
+    const { json } = await this.ok(`/weight_trend/${await this.me()}?days=${days}&to=${to}`);
+    return parseStats(json);
+  }
+
+  /** Body measurements recorded between `from` and `to` (one request per month). */
+  async getBodyRecords(from: string, to: string): Promise<BodyRecord[]> {
+    assertCalendarDate(from);
+    assertCalendarDate(to);
+    assertRange(from, to, MAX_BODY_DAYS);
+    const out: BodyRecord[] = [];
+    for (const { year, month } of monthsBetween(from, to)) {
+      const { results } = await this.list(`/body_composition?year=${year}&month=${month}`);
+      for (const r of results) {
+        const rec = parseBody(r);
+        if (rec && rec.date >= from && rec.date <= to) out.push(rec);
+      }
+    }
+    return out.sort((a, b) => a.date.localeCompare(b.date));
+  }
+
+  /** The signed-in account's goals, activity level and plan. Personal fields (e-mail, address, birth date) are never read out. */
+  async getProfileGoals(): Promise<{
+    goal: string | null;
+    activity_multiplier: number | null;
+    height_cm: number | null;
+    sex: string | null;
+    default_goals: Goals | null;
+    plan: { name: string | null; expires: string | null; active: boolean } | null;
+  }> {
+    const { json } = await this.ok(`/user/${await this.me()}`);
+    if (!isRecord(json)) throw new NagramError('The site sent no profile.');
+    const premium = isRecord(json['premium']) ? json['premium'] : null;
+    const expires = premium && typeof premium['expiry_date'] === 'string' ? premium['expiry_date'] : null;
+    const plan = premium && isRecord(premium['plan']) && typeof premium['plan']['name'] === 'string' ? premium['plan']['name'] : null;
+    return {
+      goal: typeof json['nutrition_goal'] === 'string' ? json['nutrition_goal'] : null,
+      activity_multiplier: num(json['bmr_multiplier']),
+      height_cm: num(json['height']),
+      sex: typeof json['sex'] === 'string' ? json['sex'] : null,
+      default_goals: premium ? parseGoals(premium) : null,
+      plan: premium ? { name: plan, expires, active: expires !== null && new Date(expires).getTime() > Date.now() } : null,
+    };
+  }
+
+  async listSavedMeals(limit: number, offset: number): Promise<Page<SavedMeal>> {
+    const { results, count } = await this.list(`/meal/saved_user_meals?limit=${limit}&offset=${offset}`);
+    return { items: results.map(parseSavedMeal).filter((m): m is SavedMeal => m !== null), total: count };
+  }
+
+  // ================================================================= diary: writing
+
+  /** The meal slot of a type on a day, created when it does not exist yet. */
+  async ensureMeal(date: string, mealType: MealType, day?: DiaryDay): Promise<{ mealId: string; created: boolean }> {
+    const current = day ?? (await this.getDay(date, { fresh: true }));
+    const meal = current.meals.find(m => m.meal_type === mealType);
+    if (meal) return { mealId: meal.meal_id, created: false };
+    const { json } = await this.ok('/meal', { method: 'POST', body: { meal_type: mealType, date } });
+    const id = isRecord(json) && typeof json['guid'] === 'string' ? json['guid'] : null;
+    if (!id) throw new NagramError('The site created the meal but did not say its id; check the day with get_day.');
+    return { mealId: id, created: true };
+  }
+
+  /** Quantity for a food: either `amount` in the food's own unit or `portions` of its default portion. */
+  private resolveAmount(food: Food, input: { amount?: number; unit?: FoodUnit; portions?: number }): number {
+    const { amount, unit, portions } = input;
+    if ((amount === undefined) === (portions === undefined)) throw new NagramError('Give either amount (with unit) or portions, not both and not neither.');
+    if (portions !== undefined) {
+      if (!(portions > 0)) throw new NagramError('portions must be greater than 0.');
+      if (food.portion_size === null || !(food.portion_size > 0)) {
+        throw new NagramError(`"${food.name}" has no default portion on the site; give amount in ${food.unit} instead.`);
+      }
+      return Math.round(portions * food.portion_size * 100) / 100;
+    }
+    if (amount === undefined || !(amount > 0)) throw new NagramError('amount must be greater than 0.');
+    if (unit === undefined) throw new NagramError(`Say which unit the amount is in: "${food.name}" is measured in ${food.unit}.`);
+    if (unit !== food.unit) {
+      throw new NagramError(
+        `"${food.name}" is measured in ${food.unit}, not ${unit} — the amount ${amount} would be read as ${amount} ${food.unit}. ` +
+          `Give the amount in ${food.unit}${food.portion_size !== null ? ` (one portion is ${food.portion_size} ${food.unit}, or use portions)` : ''}.`,
+      );
+    }
+    return amount;
+  }
+
+  async logFood(input: { foodId: string; amount?: number; unit?: FoodUnit; portions?: number; date: string; mealType: MealType }): Promise<LogResult> {
+    assertCalendarDate(input.date);
+    const food = await this.getFood(input.foodId);
+    const amount = this.resolveAmount(food, input);
+    const { mealId, created } = await this.ensureMeal(input.date, input.mealType);
+    let json: unknown;
+    try {
+      ({ json } = await this.ok('/meal_ingredient', { method: 'POST', body: { meal: mealId, ingredient: food.food_id, amount } }));
+    } catch (error) {
+      if (created) await this.deleteMealQuietly(mealId);
+      throw error;
+    }
+    const entry = isRecord(json) ? parseFoodEntry(json) : null;
+    if (!entry) throw new NagramError('The site accepted the entry but sent no usable answer; check the day with get_day before logging again.');
+    const warnings = await this.mirrorDrinks(input.date, [entry]);
+    return { date: input.date, meal_type: input.mealType, meal_id: mealId, created_meal: created, entry, warnings };
+  }
+
+  async logRecipe(input: { recipe: string; portions: number; date: string; mealType: MealType }): Promise<LogResult> {
+    assertCalendarDate(input.date);
+    if (!(input.portions > 0)) throw new NagramError('portions must be greater than 0.');
+    const recipe = await this.getRecipe(input.recipe);
+    const { mealId, created } = await this.ensureMeal(input.date, input.mealType);
+    let json: unknown;
+    try {
+      ({ json } = await this.ok('/meal_recipe', { method: 'POST', body: { meal: mealId, recipe: recipe.recipe_id, portion_size: input.portions } }));
+    } catch (error) {
+      if (created) await this.deleteMealQuietly(mealId);
+      throw error;
+    }
+    const entry = isRecord(json) ? parseRecipeEntry(json) : null;
+    if (!entry) throw new NagramError('The site accepted the recipe but sent no usable answer; check the day with get_day before logging again.');
+    return { date: input.date, meal_type: input.mealType, meal_id: mealId, created_meal: created, entry, warnings: [] };
+  }
+
+  /** Finds a diary line on a day, with the meal it sits in. */
+  async findEntry(date: string, entryId: string): Promise<EntryContext> {
+    assertUuid(entryId, 'entry_id');
+    const day = await this.getDay(date, { fresh: true });
+    for (const meal of day.meals) {
+      const entry = meal.entries.find(e => e.entry_id === entryId);
+      if (entry) return { day, mealId: meal.meal_id, mealType: String(meal.meal_type), entry, mealEntryCount: meal.entries.length };
+    }
+    throw new NagramError(`No entry ${entryId} on ${date}. Get entry ids from get_day (and mind the date).`);
+  }
+
+  /**
+   * Changes the quantity of a line and/or moves it to another meal of the same day.
+   * A drink's water log follows the new quantity; a meal left empty is removed.
+   */
+  async updateEntry(input: { date: string; entryId: string; amount?: number; unit?: FoodUnit; portions?: number; mealType?: MealType }): Promise<{ entry: DiaryEntry; moved_to: string | null; warnings: string[] }> {
+    assertCalendarDate(input.date);
+    if (input.amount === undefined && input.portions === undefined && input.mealType === undefined) {
+      throw new NagramError('Nothing to change: give a new amount or portions, a different meal_type, or both.');
+    }
+    const ctx = await this.findEntry(input.date, input.entryId);
+    const { entry } = ctx;
+    const body: Record<string, unknown> = {};
+
+    // Everything that can be refused is checked before a meal block is created for a move.
+    if (entry.kind === 'food') {
+      if (input.amount !== undefined || input.portions !== undefined) {
+        const food = await this.getFood(entry.item_id);
+        body['amount'] = this.resolveAmount(food, input);
+      }
+    } else if (input.amount !== undefined || input.portions !== undefined) {
+      if (input.amount !== undefined && input.portions !== undefined) throw new NagramError('Give portions, not both amount and portions.');
+      const portions = input.portions ?? input.amount;
+      if (portions === undefined || !(portions > 0)) throw new NagramError('portions must be greater than 0.');
+      body['portion_size'] = portions;
+    }
+
+    let targetMeal = ctx.mealId;
+    let createdMeal = false;
+    if (input.mealType !== undefined && input.mealType !== ctx.mealType) {
+      const ensured = await this.ensureMeal(input.date, input.mealType, ctx.day);
+      targetMeal = ensured.mealId;
+      createdMeal = ensured.created;
+    }
+    body['meal'] = targetMeal;
+
+    const route = entry.kind === 'food' ? 'meal_ingredient' : 'meal_recipe';
+    let json: unknown;
+    try {
+      ({ json } = await this.ok(`/${route}/${entry.entry_id}`, { method: 'PATCH', body }));
+    } catch (error) {
+      if (createdMeal) await this.deleteMealQuietly(targetMeal);
+      throw error;
+    }
+    const updated = isRecord(json) ? (entry.kind === 'food' ? parseFoodEntry(json) : parseRecipeEntry(json)) : null;
+    if (!updated) throw new NagramError('The site accepted the change but sent no usable answer; check the day with get_day.');
+
+    const warnings: string[] = [];
+    if (targetMeal !== ctx.mealId && ctx.mealEntryCount === 1) await this.deleteMealQuietly(ctx.mealId);
+    if (entry.kind === 'food' && body['amount'] !== undefined) warnings.push(...(await this.updateMirror(ctx.day, updated)));
+    return { entry: updated, moved_to: targetMeal !== ctx.mealId ? (input.mealType ?? null) : null, warnings };
+  }
+
+  /** Deletes one line, its water log (for a drink) and the meal if it was the last line. Confirms by re-reading the day. */
+  async deleteEntry(date: string, entryId: string): Promise<{ deleted: DiaryEntry; remaining_entries: number; warnings: string[] }> {
+    assertCalendarDate(date);
+    const ctx = await this.findEntry(date, entryId);
+    const route = ctx.entry.kind === 'food' ? 'meal_ingredient' : 'meal_recipe';
+    await this.ok(`/${route}/${entryId}`, { method: 'DELETE' });
+    const warnings: string[] = [];
+    if (ctx.entry.kind === 'food') {
+      const log = ctx.day.water_logs.find(w => w.entry_id === entryId);
+      if (log) {
+        try {
+          await this.ok(`/water_intake/${log.water_log_id}`, { method: 'DELETE' });
+        } catch (error) {
+          if (isFatal(error)) throw error;
+          warnings.push(`The line was deleted but its water log was not: ${errorMessage(error)}`);
+        }
+      }
+    }
+    if (ctx.mealEntryCount === 1) await this.deleteMealQuietly(ctx.mealId);
+    const after = await this.getDay(date, { fresh: true });
+    if (after.meals.some(m => m.entries.some(e => e.entry_id === entryId))) {
+      throw new NagramError(`The site accepted the delete but the entry ${entryId} is still on ${date}.`);
+    }
+    return { deleted: ctx.entry, remaining_entries: after.meals.reduce((n, m) => n + m.entries.length, 0), warnings };
+  }
+
+  /** Deletes a day with everything in it (meals, note, water logs). */
+  async deleteDay(date: string): Promise<{ removed_entries: number; removed_water_logs: number }> {
+    assertCalendarDate(date);
+    const day = await this.getDay(date, { fresh: true });
+    const count = day.meals.reduce((n, m) => n + m.entries.length, 0);
+    if (!day.exists) return { removed_entries: 0, removed_water_logs: 0 };
+    // The site refuses to delete a day that still has water logs of its own ("has logs"), so they go first.
+    // (The water logs of drink lines go with the lines.)
+    const standalone = day.water_logs.filter(w => w.entry_id === null);
+    for (const log of standalone) await this.ok(`/water_intake/${log.water_log_id}`, { method: 'DELETE' }, [404]);
+    try {
+      await this.ok(`/meal_day/${date}`, { method: 'DELETE' }, [404]);
+    } catch (error) {
+      if (error instanceof NagramError && /RELATED_LOGS_EXIST|has logs/i.test(error.message)) {
+        throw new NagramError(
+          `The site will not delete ${date} because it still has logs attached (probably activities synced from a watch or phone). ` +
+            'Delete its entries one by one with delete_diary_entry instead.',
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+    return { removed_entries: count, removed_water_logs: standalone.length };
+  }
+
+  async setNote(date: string, note: string): Promise<void> {
+    assertCalendarDate(date);
+    await this.ok('/meal_day/set_note', { method: 'POST', body: { date, note } });
+  }
+
+  /**
+   * Copies one meal onto another day (or another slot). The copy becomes an
+   * additional meal block, unless `replace` is set: then the target day's meal of
+   * that type is overwritten by the copy.
+   */
+  async copyMeal(input: { date: string; mealType: MealType; toDate: string; toMealType: MealType; replace: boolean }): Promise<{ meal_id: string; entries: DiaryEntry[]; replaced: boolean; warnings: string[] }> {
+    assertCalendarDate(input.date);
+    assertCalendarDate(input.toDate);
+    const source = (await this.getDay(input.date, { fresh: true })).meals.find(m => m.meal_type === input.mealType && m.entries.length > 0);
+    if (!source) throw new NagramError(`There is no ${input.mealType} with entries on ${input.date}.`);
+    const target = await this.getDay(input.toDate, { fresh: true });
+    const existing = target.meals.find(m => m.meal_type === input.toMealType);
+    if (existing?.meal_id === source.meal_id || (!input.replace && input.toDate === input.date && input.toMealType === input.mealType)) {
+      // Copying a meal onto itself would duplicate it (or, with replace, overwrite it with itself); never what is meant.
+      throw new NagramError('Source and target are the same meal. Pick another day or meal.');
+    }
+    const body: Record<string, unknown> = { date: input.toDate, meal_type: input.toMealType };
+    const overwrite = input.replace && existing ? existing.meal_id : null;
+    if (overwrite) body['overwrite_guid'] = overwrite;
+    const { json } = await this.ok(`/meal/${source.meal_id}/duplicate_meal`, { method: 'POST', body });
+    const copied = isRecord(json) ? parseMeal(json) : null;
+    if (!copied) throw new NagramError('The site copied the meal but sent no usable answer; check the target day with get_day.');
+    // A replaced meal's old water logs are gone with it on the site; the new lines need their own.
+    const warnings = await this.mirrorDrinks(input.toDate, copied.entries);
+    return { meal_id: copied.meal_id, entries: copied.entries, replaced: overwrite !== null, warnings };
+  }
+
+  /**
+   * Copies a whole day. The site REPLACES the target day, so a target that already
+   * has entries is refused unless `replace` is set.
+   */
+  async copyDay(input: { date: string; toDate: string; replace: boolean }): Promise<{ date: string; meals: number; entries: number; replaced_entries: number; warnings: string[] }> {
+    assertCalendarDate(input.date);
+    assertCalendarDate(input.toDate);
+    if (input.date === input.toDate) throw new NagramError('Source and target are the same day.');
+    const source = await this.getDay(input.date, { fresh: true });
+    if (source.meals.every(m => m.entries.length === 0)) throw new NagramError(`${input.date} has no entries to copy.`);
+    const target = await this.getDay(input.toDate, { fresh: true });
+    const existing = target.meals.reduce((n, m) => n + m.entries.length, 0);
+    if (existing > 0 && !input.replace) {
+      throw new NagramError(
+        `${input.toDate} already has ${existing} entr${existing === 1 ? 'y' : 'ies'}, and copying a day REPLACES the target day. ` +
+          'Ask the user, then call again with replace=true to overwrite it, or copy single meals with copy_meal instead.',
+      );
+    }
+    const { json } = await this.ok(`/meal_day/${input.date}/duplicate_day`, { method: 'POST', body: { date: input.toDate } });
+    const copied = isRecord(json) ? parseDay(input.toDate, json, true) : null;
+    if (!copied) throw new NagramError('The site copied the day but sent no usable answer; check the target day with get_day.');
+    const warnings = await this.mirrorDrinks(input.toDate, copied.meals.flatMap(m => m.entries));
+    return {
+      date: input.toDate,
+      meals: copied.meals.length,
+      entries: copied.meals.reduce((n, m) => n + m.entries.length, 0),
+      replaced_entries: existing,
+      warnings,
+    };
+  }
+
+  /** Writes a saved meal ("moje jídlo") into a day as a new meal block. */
+  async logSavedMeal(input: { mealId: string; date: string; mealType: MealType }): Promise<{ meal_id: string; entries: DiaryEntry[]; warnings: string[] }> {
+    assertUuid(input.mealId, 'meal_id');
+    assertCalendarDate(input.date);
+    const { json } = await this.ok(`/meal/${input.mealId}/duplicate_meal`, { method: 'POST', body: { date: input.date, meal_type: input.mealType } });
+    const copied = isRecord(json) ? parseMeal(json) : null;
+    if (!copied) throw new NagramError('The site wrote the meal but sent no usable answer; check the day with get_day.');
+    const warnings = await this.mirrorDrinks(input.date, copied.entries);
+    return { meal_id: copied.meal_id, entries: copied.entries, warnings };
+  }
+
+  // ---------------------------------------------------------------- water
+
+  async logWater(input: { date: string; amountMl: number; name?: string }): Promise<WaterLog> {
+    assertCalendarDate(input.date);
+    if (!(input.amountMl > 0)) throw new NagramError('amount_ml must be greater than 0.');
+    const { json } = await this.ok('/water_intake', {
+      method: 'POST',
+      body: { amount: Math.round(input.amountMl), log_name: input.name?.trim() || 'Voda', date: input.date },
+    });
+    const log = isRecord(json) ? parseWaterLog(json) : null;
+    if (!log) throw new NagramError('The site saved the water but sent no usable answer; check the day with get_day.');
+    return log;
+  }
+
+  /** Deletes a water log. A log that mirrors a drink line should be removed by deleting that line instead. */
+  async deleteWaterLog(date: string, waterLogId: string): Promise<{ mirrors_entry: string | null }> {
+    assertUuid(waterLogId, 'water_log_id');
+    const day = await this.getDay(date, { fresh: true });
+    const log = day.water_logs.find(w => w.water_log_id === waterLogId);
+    if (!log) throw new NagramError(`No water log ${waterLogId} on ${date}.`);
+    if (log.entry_id) {
+      throw new NagramError(`That water log mirrors the drink line ${log.entry_id}; delete that line with delete_diary_entry and the log goes with it.`);
+    }
+    await this.ok(`/water_intake/${waterLogId}`, { method: 'DELETE' });
+    return { mirrors_entry: null };
+  }
+
+  async setWaterGoal(ml: number): Promise<void> {
+    if (!Number.isFinite(ml) || ml < 250 || ml > 10_000) throw new NagramError('The drinking goal must be between 250 and 10000 ml.');
+    await this.ok('/meal_plan/set_water_goal', { method: 'POST', body: { water_intake_goal: Math.round(ml) } });
+  }
+
+  private isDrink(entry: DiaryEntry): boolean {
+    return entry.kind === 'food' && entry.sub_food_category !== null && DRINK_CATEGORIES.has(entry.sub_food_category);
+  }
+
+  /** Writes the water logs the web app would write for new drink lines. Failures become warnings: the diary lines are already saved. */
+  private async mirrorDrinks(date: string, entries: DiaryEntry[]): Promise<string[]> {
+    const warnings: string[] = [];
+    for (const entry of entries.filter(e => this.isDrink(e) && e.amount !== null)) {
+      if (entry.unit === 'piece') {
+        // The water log is in millilitres; a drink counted in pieces has no volume to write.
+        warnings.push(`"${entry.name}" is counted in pieces, so no water log was written for it (add one with log_water if it should count).`);
+        continue;
+      }
+      try {
+        await this.ok('/water_intake', {
+          method: 'POST',
+          body: { amount: Math.round(entry.amount ?? 0), log_name: entry.name, date, ingredient_guid: entry.entry_id },
+        });
+      } catch (error) {
+        if (isFatal(error)) throw error;
+        warnings.push(`"${entry.name}" was saved but its water log was not (hydration totals may be low): ${errorMessage(error)}`);
+      }
+    }
+    return warnings;
+  }
+
+  private async updateMirror(day: DiaryDay, entry: DiaryEntry): Promise<string[]> {
+    if (!this.isDrink(entry) || entry.amount === null) return [];
+    const log = day.water_logs.find(w => w.entry_id === entry.entry_id);
+    if (!log) return [];
+    try {
+      await this.ok(`/water_intake/${log.water_log_id}`, { method: 'PATCH', body: { amount: Math.round(entry.amount), log_name: entry.name } });
+      return [];
+    } catch (error) {
+      if (isFatal(error)) throw error;
+      return [`The line was changed but its water log was not (hydration totals may be off): ${errorMessage(error)}`];
+    }
+  }
+
+  private async deleteMealQuietly(mealId: string): Promise<void> {
+    try {
+      await this.ok(`/meal/${mealId}`, { method: 'DELETE' }, [404]);
+    } catch (error) {
+      if (isFatal(error)) throw error;
+      // An empty meal block left behind is harmless.
+    }
+  }
+
+  // ================================================================= body and goals
+
+  /** Records body measurements for a day; only the given values change. */
+  async saveBody(date: string, values: BodyInput): Promise<BodyRecord> {
+    assertCalendarDate(date);
+    const map: Array<[keyof BodyInput, string]> = [
+      ['weight', 'weight'],
+      ['muscle_mass', 'muscle_mass'],
+      ['body_fat', 'body_fat'],
+      ['waist', 'waist_girth'],
+      ['hips', 'hips_girth'],
+      ['chest', 'chest_girth'],
+      ['thigh', 'thigh_girth'],
+      ['arm', 'arm_girth'],
+    ];
+    const fields: Record<string, string> = {};
+    for (const [key, site] of map) {
+      const v = values[key];
+      if (v === undefined || v === null) continue;
+      if (!Number.isFinite(v) || v <= 0 || v > 1000) throw new NagramError(`${key} must be a positive number.`);
+      fields[site] = String(v);
+    }
+    if (Object.keys(fields).length === 0) throw new NagramError('Give at least one measurement.');
+    const existing = (await this.getBodyRecords(date, date)).some(r => r.date === date);
+    const { json } = existing
+      ? await this.ok(`/body_composition/${date}`, { method: 'PATCH', body: fields })
+      : await this.ok('/body_composition', { method: 'POST', body: { date, ...fields } });
+    const record = isRecord(json) ? parseBody(json) : null;
+    if (!record) throw new NagramError('The site saved the measurements but sent no usable answer; check with get_body_history.');
+    return record;
+  }
+
+  /**
+   * Changes goals the way the site's goal form does: for one day (or from that
+   * day on), and, when the day is today, also the account's default goals that new
+   * days start from. Only the given values change. kcal and kilojoules are kept in step.
+   */
+  async updateGoals(input: { date: string; values: GoalsInput; futureDays: boolean }): Promise<{ before: Goals | null; after: Goals | null; applied_to: string[]; warnings: string[] }> {
+    assertCalendarDate(input.date);
+    const day = await this.getDay(input.date, { fresh: true });
+    const before = day.goals ?? (await this.getProfileGoals()).default_goals;
+    if (!before) throw new NagramError('The site has no goals for that day to start from; set them in the app once first.');
+    const v = input.values;
+    const next: Goals = { ...before };
+    for (const key of ['protein', 'carbohydrates', 'fat', 'fiber', 'sugars', 'saturated_fat', 'salt'] as const) {
+      const value = v[key];
+      if (value !== undefined) next[key] = value;
+    }
+    if (v.kcal !== undefined && v.kilojoules !== undefined) throw new NagramError('Give kcal or kilojoules, not both.');
+    if (v.kcal !== undefined) {
+      next.kcal = Math.round(v.kcal);
+      next.kilojoules = kcalToKj(v.kcal);
+    } else if (v.kilojoules !== undefined) {
+      next.kilojoules = Math.round(v.kilojoules);
+      next.kcal = kjToKcal(v.kilojoules);
+    }
+    if (JSON.stringify(next) === JSON.stringify(before)) throw new NagramError('Those values are already the goals; nothing to change.');
+    for (const [key, value] of Object.entries(next)) {
+      if (value === null || !Number.isFinite(value) || value < 0) throw new NagramError(`${key} must be a number of 0 or more (the site needs all goals set).`);
+    }
+    const payload = {
+      kilojoules: next.kilojoules,
+      calories: next.kcal,
+      protein: next.protein,
+      carbohydrates: next.carbohydrates,
+      fat: next.fat,
+      fiber: next.fiber,
+      sugars: next.sugars,
+      saturated_fats: next.saturated_fat,
+      salt: next.salt,
+    };
+    const applied: string[] = [];
+    if (input.futureDays) {
+      await this.ok('/meal_day/bulk_update_goals', { method: 'POST', body: { ...payload, start_date: input.date } });
+      applied.push(`${input.date} and every later day that already exists`);
+    } else {
+      await this.ok('/meal_day/update_day_goals', { method: 'POST', body: { ...payload, date: input.date } });
+      applied.push(input.date);
+    }
+    const warnings: string[] = [];
+    if (input.date === todayPrague()) {
+      try {
+        await this.ok(`/user/${await this.me()}/macros_premium`, { method: 'PATCH', body: payload });
+        applied.push('the default goals new days start from');
+      } catch (error) {
+        // The day's goals are already written, so this must not look like "nothing changed".
+        const why = error instanceof NagramError && /Premium/.test(error.message) ? 'that needs NaGram Premium' : errorMessage(error);
+        warnings.push(`The goals of ${input.date} were changed, but the default goals new days start from were not (${why}).`);
+      }
+    }
+    const macroEnergy = ((next.protein ?? 0) + (next.carbohydrates ?? 0)) * 4 + (next.fat ?? 0) * 9;
+    if (next.kcal !== null && Math.abs(macroEnergy - next.kcal) > 100) {
+      warnings.push(`Protein, carbohydrate and fat add up to about ${Math.round(macroEnergy)} kcal, which differs from the energy goal of ${next.kcal} kcal by more than 100.`);
+    }
+    return { before, after: next, applied_to: applied, warnings };
+  }
+}
+
+// ===================================================================== helpers
+
+function dedupe(foods: Array<Food | null>): Food[] {
+  const seen = new Set<string>();
+  const out: Food[] = [];
+  for (const f of foods) {
+    if (f && !seen.has(f.food_id)) {
+      seen.add(f.food_id);
+      out.push(f);
+    }
+  }
+  return out;
+}
+
+function assertUuid(value: string, what: string): void {
+  if (!UUID.test(value)) throw new NagramError(`${what} "${value}" is not an id (36 characters like 123e4567-e89b-12d3-a456-426614174000).`);
+}
+
+function assertRange(from: string, to: string, maxDays: number): void {
+  const n = daysBetween(from, to) + 1;
+  if (n < 1) throw new NagramError('"from" must not be after "to".');
+  if (n > maxDays) throw new NagramError(`That is ${n} days; at most ${maxDays} are allowed here.`);
+}
+
+const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+export { assertRange };

@@ -1,0 +1,38 @@
+{
+  "name": "nagram-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Self-hosted remote MCP server exposing nagram.cz food logging to AI agents",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ochodnicky/nagram-mcp.git"
+  },
+  "bugs": "https://github.com/ochodnicky/nagram-mcp/issues",
+  "homepage": "https://github.com/ochodnicky/nagram-mcp#readme",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test \"dist/**/*.test.js\"",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/express": "^2.0.2",
+    "@modelcontextprotocol/node": "^2.1.2",
+    "@modelcontextprotocol/server": "^2.4.0",
+    "express": "^5.2.1",
+    "express-rate-limit": "^8.7.5",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@types/express": "^5.0.6",
+    "@types/node": "^24.13.3",
+    "typescript": "^5.9.3"
+  }
+}

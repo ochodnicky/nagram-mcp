@@ -1,0 +1,226 @@
+#!/usr/bin/env node
+/**
+ * Live smoke test: runs the compiled client against the real nagram.cz with
+ * YOUR account, to catch the site changing under us.
+ *
+ *   npm run build && NAGRAM_EMAIL=... NAGRAM_PASSWORD=... node scripts/smoke.mjs
+ *   ... node scripts/smoke.mjs --write      # also exercises the write paths
+ *
+ * Default mode only reads. With --write, every write happens on a test day that
+ * is completely empty: the first empty day at least 30 days ahead, together with
+ * the day after it (the run aborts if either has entries). Everything created
+ * there is deleted again (the days are removed, an own food is created and
+ * removed, a water log is added and removed), and the run ends by checking that
+ * both days are empty again. Nothing on today or earlier days is ever modified:
+ * the body-measurement write is not exercised here (a record cannot be deleted
+ * again), it is covered by the unit tests. Press Ctrl-C and the clean-up still
+ * runs. Exit code 1 if any check fails.
+ */
+
+const dist = p => new URL(`../dist/${p}`, import.meta.url).href;
+const { NagramClient, todayPrague, shiftDate, DRINK_CATEGORIES } = await import(dist('nagram/client.js'));
+const { rankNutrient } = await import(dist('nagram/ranking.js'));
+const { entriesToCsv } = await import(dist('nagram/export.js'));
+const { summarizeStats } = await import(dist('nagram/stats.js'));
+
+if (!process.env.NAGRAM_EMAIL || !process.env.NAGRAM_PASSWORD) {
+  console.error('Set NAGRAM_EMAIL and NAGRAM_PASSWORD in the environment first.');
+  process.exit(2);
+}
+const WRITE = process.argv.includes('--write');
+const client = new NagramClient({ email: process.env.NAGRAM_EMAIL, password: process.env.NAGRAM_PASSWORD });
+
+let failures = 0;
+let interrupted = false;
+const ok = (name, cond, extra = '') => {
+  if (interrupted) throw new Error('interrupted by Ctrl-C');
+  if (!cond) failures += 1;
+  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${extra ? `  — ${extra}` : ''}`);
+};
+const section = t => console.log(`\n=== ${t} ===`);
+const sum = day => day.meals.reduce((n, m) => n + m.entries.length, 0);
+
+const today = todayPrague();
+console.log(`today ${today}, mode: ${WRITE ? 'READ + WRITE (empty test days only)' : 'read-only'}`);
+
+// ------------------------------------------------------------------ reads
+section('Food search');
+const eggs = await client.searchFoods('vejce', 5);
+ok('search finds eggs', eggs.items.length > 0, eggs.items.map(f => `${f.name} [${f.unit}]`).join(' | '));
+const boiled = eggs.items.find(f => f.unit === 'piece') ?? eggs.items[0];
+const one = await client.getFood(boiled.food_id);
+ok('get_food by id', one.food_id === boiled.food_id && one.nutrients.kcal !== null, `${one.name}: ${one.nutrients.kcal} kcal per ${one.per_amount} ${one.unit}`);
+ok('accent-free search matches accented names', (await client.searchFoods('Rajče', 3)).items.some(f => /raj/i.test(f.name)));
+const fav = await client.listFavoriteFoods(undefined, 5, 0);
+ok('favourites', fav.items.length > 0 || fav.total === 0, `${fav.total} favourites`);
+const recent = await client.listRecentFoods(5, 0);
+ok('recent foods', recent.items.length > 0 || recent.total === 0, `${recent.total} recent`);
+const own = await client.listOwnFoods(undefined, 5, 0);
+ok('own foods', own.items.every(f => f.is_own), `${own.total} own`);
+
+section('Recipes');
+const rs = await client.searchRecipes('kure', 3);
+ok('recipe search', rs.items.length > 0, rs.items.map(r => `${r.name} ${r.per_portion.kcal} kcal/portion`).join(' | '));
+const recipe = await client.getRecipe(rs.items[0].slug);
+ok('recipe detail has ingredients and steps', recipe.ingredients.length > 0 && recipe.steps.length > 0, `${recipe.ingredients.length} ingredients, ${recipe.steps.length} steps`);
+ok('recipe by id', (await client.getRecipe(recipe.recipe_id)).slug === recipe.slug);
+ok('favourite recipes', (await client.listFavoriteRecipes(5, 0)).total >= 0);
+
+section('Diary reading');
+const day = await client.getDay(today);
+ok('today parses', day.date === today && Array.isArray(day.meals), `${sum(day)} entries, goal ${day.goals?.kcal} kcal`);
+const range = await client.getDays(shiftDate(today, -6), today);
+ok('7-day range, both end days', range.length === 7 && range[0].date === shiftDate(today, -6) && range[6].date === today, range.map(o => o.status[0]).join(' '));
+const long = await client.getDays(shiftDate(today, -13), today);
+const ranked = rankNutrient(long, 'protein', 3);
+console.log('   top protein:', ranked.ranking.map(i => `${i.name} ${i.total} g`).join(' | ') || '(no filled days)');
+ok('csv export', entriesToCsv(long).csv.startsWith('date,meal,type,name'));
+const body = await client.getBodyRecords(shiftDate(today, -60), today);
+ok('body records', Array.isArray(body), `${body.length} records`);
+try {
+  const stats = await client.getStats(14, today);
+  ok('stats (Premium)', Array.isArray(stats.days), `${stats.days.length} days with data; avg ${summarizeStats(stats.days, today).average.kcal} kcal`);
+} catch (e) {
+  ok('stats (Premium)', /Premium/.test(String(e.message)), String(e.message));
+}
+const profile = await client.getProfileGoals();
+ok('profile goals', profile.default_goals !== null || profile.plan === null, `goal ${profile.goal}, plan ${profile.plan?.name}`);
+ok('profile leaks no personal field', !/@|birth|street/i.test(JSON.stringify(profile)));
+const saved = await client.listSavedMeals(5, 0);
+ok('saved meals', saved.total >= 0, `${saved.total} saved`);
+
+if (!WRITE) {
+  console.log(`\n${failures === 0 ? 'ALL PASSED' : failures + ' FAILED'} (read-only; run with --write to exercise the write paths)`);
+  process.exit(failures === 0 ? 0 : 1);
+}
+
+// ------------------------------------------------------------------ writes
+section('Choosing empty test days');
+let testDay = null;
+for (let n = 30; n < 90 && testDay === null; n += 2) {
+  const a = shiftDate(today, n);
+  const b = shiftDate(a, 1);
+  const [da, db] = [await client.getDay(a), await client.getDay(b)];
+  if (!da.exists && !db.exists) testDay = a;
+}
+if (testDay === null) {
+  console.error('No two consecutive empty days found 30-90 days ahead; refusing to write.');
+  process.exit(2);
+}
+const testDay2 = shiftDate(testDay, 1);
+console.log(`test days: ${testDay} and ${testDay2}`);
+
+let ownFoodId = null;
+// Ctrl-C must not leave the test days behind: turn it into a normal exception path so `finally` runs.
+process.on('SIGINT', () => {
+  interrupted = true;
+  console.error('\nInterrupted - finishing the current request, then cleaning up...');
+});
+try {
+  section('Logging food');
+  const eggPiece = eggs.items.find(f => f.unit === 'piece');
+  if (eggPiece) {
+    const r = await client.logFood({ foodId: eggPiece.food_id, amount: 2, unit: 'piece', date: testDay, mealType: 'Breakfast' });
+    ok('log 2 pieces creates the meal and the entry', r.created_meal && r.entry.amount === 2 && r.entry.unit === 'piece', `${r.entry.nutrients.kcal} kcal`);
+    let refused = false;
+    try {
+      await client.logFood({ foodId: eggPiece.food_id, amount: 100, unit: 'g', date: testDay, mealType: 'Breakfast' });
+    } catch {
+      refused = true;
+    }
+    ok('a unit that does not match the food is refused', refused);
+    const r2 = await client.logFood({ foodId: eggPiece.food_id, portions: 1, date: testDay, mealType: 'Breakfast' });
+    ok('portions resolve to the default portion', r2.entry.amount === (eggPiece.portion_size ?? 1) && !r2.created_meal);
+    const d1 = await client.getDay(testDay);
+    ok('both lines are in one meal', d1.meals.length === 1 && d1.meals[0].entries.length === 2);
+
+    section('Update, move, delete');
+    const up = await client.updateEntry({ date: testDay, entryId: r.entry.entry_id, amount: 3, unit: 'piece' });
+    ok('amount changed and nutrients rescaled', up.entry.amount === 3 && up.entry.nutrients.kcal > r.entry.nutrients.kcal);
+    const mv = await client.updateEntry({ date: testDay, entryId: r.entry.entry_id, mealType: 'Lunch' });
+    ok('moved to Lunch', mv.moved_to === 'Lunch');
+    const d2 = await client.getDay(testDay);
+    ok('Lunch holds the line, Breakfast the other', d2.meals.find(m => m.meal_type === 'Lunch')?.entries.length === 1 && d2.meals.find(m => m.meal_type === 'Breakfast')?.entries.length === 1);
+    const del = await client.deleteEntry(testDay, r2.entry.entry_id);
+    ok('delete confirms and removes the now-empty meal', del.remaining_entries === 1 && (await client.getDay(testDay)).meals.every(m => m.meal_type !== 'Breakfast'));
+  } else {
+    console.log('SKIP  no piece-measured egg in the search results');
+  }
+
+  section('Drinks and water');
+  const beer = (await client.searchFoods('pivo', 30)).items.find(f => f.unit === 'ml' && f.sub_food_category && DRINK_CATEGORIES.has(f.sub_food_category));
+  if (beer) {
+    const amount = 250;
+    const d = await client.logFood({ foodId: beer.food_id, amount, unit: beer.unit, date: testDay, mealType: 'Dinner' });
+    const after = await client.getDay(testDay);
+    const log = after.water_logs.find(w => w.entry_id === d.entry.entry_id);
+    ok('a drink writes its water log', !!log && log.amount_ml === Math.round(amount), `${beer.name}`);
+    await client.updateEntry({ date: testDay, entryId: d.entry.entry_id, amount: amount + 50, unit: beer.unit });
+    const upd = (await client.getDay(testDay)).water_logs.find(w => w.entry_id === d.entry.entry_id);
+    ok('the water log follows a new amount', upd?.amount_ml === Math.round(amount + 50));
+    await client.deleteEntry(testDay, d.entry.entry_id);
+    ok('deleting the drink removes its water log', !(await client.getDay(testDay)).water_logs.some(w => w.entry_id === d.entry.entry_id));
+  } else {
+    console.log('SKIP  no drink found');
+  }
+  const w = await client.logWater({ date: testDay, amountMl: 200 });
+  ok('plain water log', (await client.getDay(testDay)).water_logs.some(x => x.water_log_id === w.water_log_id));
+  await client.deleteWaterLog(testDay, w.water_log_id);
+  ok('plain water log deleted', !(await client.getDay(testDay)).water_logs.some(x => x.water_log_id === w.water_log_id));
+
+  section('Own food, recipe, note');
+  const created = await client.createOwnFood({ name: 'ZZ nagram-mcp smoke test', unit: 'piece', kcal: 100, protein: 5, carbohydrates: 10, fat: 2 });
+  ownFoodId = created.food.food_id;
+  ok('own food created', created.food.is_own && !created.reused, `${created.food.status}`);
+  ok('an identical own food is reused', (await client.createOwnFood({ name: 'zz NAGRAM-mcp smoke test', unit: 'piece', kcal: 100, protein: 5, carbohydrates: 10, fat: 2 })).reused);
+  const custom = await client.logFood({ foodId: ownFoodId, amount: 1, unit: 'piece', date: testDay, mealType: 'Snack' });
+  ok('own food logged', custom.entry.nutrients.kcal === 100);
+  const lr = await client.logRecipe({ recipe: recipe.recipe_id, portions: 1.5, date: testDay, mealType: 'Dinner' });
+  ok('recipe logged, nutrition scales with portions', lr.entry.kind === 'recipe' && lr.entry.amount === 1.5, `${lr.entry.nutrients.kcal} kcal`);
+  const lr2 = await client.updateEntry({ date: testDay, entryId: lr.entry.entry_id, portions: 2 });
+  ok('recipe portions updated', lr2.entry.amount === 2);
+  await client.setNote(testDay, 'smoke test');
+  ok('note set', (await client.getDay(testDay)).note === 'smoke test');
+
+  section('Copy');
+  let refused = false;
+  try {
+    await client.copyDay({ date: testDay, toDate: testDay2, replace: false });
+    await client.copyDay({ date: testDay, toDate: testDay2, replace: false });
+  } catch {
+    refused = true;
+  }
+  ok('copy_day onto a day with entries is refused without replace', refused);
+  const cd = await client.copyDay({ date: testDay, toDate: testDay2, replace: true });
+  ok('copy_day with replace overwrites instead of doubling', cd.entries === sum(await client.getDay(testDay)) && sum(await client.getDay(testDay2)) === cd.entries, `${cd.entries} entries`);
+  const cm = await client.copyMeal({ date: testDay, mealType: 'Snack', toDate: testDay2, toMealType: 'Late_snack', replace: false });
+  ok('copy_meal into another slot', cm.entries.length === 1 && (await client.getDay(testDay2)).meals.some(m => m.meal_type === 'Late_snack'));
+
+  section('Goals on the test day only');
+  const before = await client.getDay(testDay);
+  const baseSalt = before.goals?.salt ?? (await client.getProfileGoals()).default_goals?.salt ?? 5;
+  const g = await client.updateGoals({ date: testDay, values: { salt: baseSalt + 1 }, futureDays: false });
+  ok('goal changed for that day only', (await client.getDay(testDay)).goals?.salt === baseSalt + 1 && g.applied_to.length === 1, g.applied_to.join(', '));
+} finally {
+  section('Clean-up');
+  for (const d of [testDay, testDay2]) {
+    try {
+      await client.deleteDay(d);
+    } catch (e) {
+      ok(`delete ${d}`, false, String(e.message));
+    }
+  }
+  if (ownFoodId) {
+    try {
+      await client.deleteOwnFood(ownFoodId);
+    } catch (e) {
+      ok('delete own test food', false, String(e.message));
+    }
+  }
+  const [a, b] = [await client.getDay(testDay), await client.getDay(testDay2)];
+  ok('both test days are empty again', !a.exists && !b.exists);
+  ok('the test own food is gone', (await client.listOwnFoods('zz nagram-mcp smoke', 5, 0)).total === 0);
+}
+
+console.log(`\n${failures === 0 ? 'ALL PASSED' : failures + ' FAILED'}`);
+process.exit(failures === 0 ? 0 : 1);

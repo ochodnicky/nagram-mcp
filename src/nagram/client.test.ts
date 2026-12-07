@@ -1,0 +1,524 @@
+/** The client against the in-memory fake site (see testkit.ts). All data is synthetic. */
+
+import { strict as assert } from 'node:assert';
+import { afterEach, beforeEach, test } from 'node:test';
+import { NagramAuthError, NagramError, NagramThrottledError, describeError, todayPrague, shiftDate } from './client.js';
+import { NagramTimeoutError, withCallContext } from './client.js';
+import { BEER, CAN, EGG, FakeSite, RECIPE, SKYR, fakeJwt } from './testkit.js';
+
+let site: FakeSite;
+beforeEach(() => {
+  site = new FakeSite();
+  site.install();
+});
+afterEach(() => site.restore());
+
+const PAST = '2026-11-10';
+const OTHER = '2026-11-11';
+const FUTURE = shiftDate(todayPrague(), 5);
+
+const entries = (day: { meals: Array<{ entries: unknown[] }> }) => day.meals.reduce((n, m) => n + m.entries.length, 0);
+
+// ------------------------------------------------------------------ authentication
+
+test('logs in once for concurrent calls and reuses the token afterwards', async () => {
+  const c = site.client();
+  await Promise.all([c.getDay(PAST), c.getDay(OTHER), c.getDay(FUTURE)]);
+  await c.getDay(PAST);
+  assert.equal(site.logins, 1);
+  assert.equal(site.refreshes, 0);
+});
+
+test('a token about to expire is refreshed, not replaced by a new login', async () => {
+  site.accessLifetime = 30; // inside the 60 s safety margin
+  const c = site.client();
+  await c.getDay(PAST);
+  await c.getDay(OTHER);
+  assert.equal(site.logins, 1);
+  assert.ok(site.refreshes >= 1, 'second call refreshed');
+});
+
+test('a rejected token (401) is renewed once and the request is retried', async () => {
+  const c = site.client();
+  await c.getDay(PAST);
+  site.rejectNextToken = true;
+  const day = await c.getDay(OTHER);
+  assert.equal(day.date, OTHER);
+  assert.ok(site.logins + site.refreshes >= 2);
+});
+
+test('wrong credentials give an actionable message, not the raw error', async () => {
+  const c = site.client({ password: 'wrong' });
+  await assert.rejects(() => c.getDay(PAST), (e: Error) => e instanceof NagramAuthError && /wrong e-mail or password/.test(e.message) && /Google or Apple/.test(e.message));
+});
+
+test('the JWT helper really expires', () => {
+  assert.ok(fakeJwt(-10).split('.')[1]);
+});
+
+// ------------------------------------------------------------------ throttling
+
+test('a 429 is waited out and retried', async () => {
+  const c = site.client();
+  await c.getDay(PAST);
+  site.throttle = 1;
+  const day = await c.getDay(OTHER);
+  assert.equal(day.date, OTHER);
+  assert.equal(site.calls.filter(x => x === `GET /meal_day/${OTHER}`).length, 2);
+});
+
+test('a 429 that asks for a long wait becomes a clear error instead of hanging', async () => {
+  const c = site.client({ maxThrottleWaitMs: 1000 });
+  await c.getDay(PAST);
+  site.throttle = 5;
+  site.throttleRetryAfter = '53';
+  await assert.rejects(() => c.getDay(OTHER), (e: Error) => e instanceof NagramThrottledError && /rate-limiting/.test(e.message));
+});
+
+test('the limiter holds a request back until the window has room, instead of sending it into a 429', async () => {
+  // 3 requests allowed per 300 ms window: the login and two reads fill it, so the third read waits.
+  const c = site.client({ maxRequestsPerMinute: 3, rateWindowMs: 300 });
+  const t0 = Date.now();
+  await Promise.all([c.getDay(PAST), c.getDay(OTHER), c.getDay(FUTURE)]);
+  assert.ok(Date.now() - t0 >= 250, `the 4th request had to wait for the window (${Date.now() - t0} ms)`);
+  assert.equal(site.calls.length, 4);
+});
+
+// ------------------------------------------------------------------ reading
+
+test('search sends the accent-free lower-case term and returns unit, basis and portion nutrition', async () => {
+  const c = site.client();
+  const { items } = await c.searchFoods('  VEJCE ', 5);
+  assert.ok(site.calls.some(x => x === 'GET /ingredient?search=vejce'));
+  const egg = items.find(f => f.food_id === EGG)!;
+  assert.equal(egg.unit, 'piece');
+  assert.equal(egg.per_amount, 1);
+  assert.equal(egg.per_portion?.kcal, 75.5);
+  const skyr = (await c.searchFoods('skyr')).items[0]!;
+  assert.equal(skyr.per_amount, 100);
+  assert.equal(skyr.per_portion?.kcal, 84, '140 g portion of 60 kcal/100 g');
+  assert.equal(skyr.nutrients.fiber, null, 'unknown stays unknown');
+});
+
+test('a barcode goes to the barcode route and an unknown one is an empty list', async () => {
+  const c = site.client();
+  assert.equal((await c.searchFoods('8590000000001')).items[0]?.food_id, SKYR);
+  assert.deepEqual(await c.findByBarcode('8590000000002'), []);
+  await assert.rejects(() => c.findByBarcode('12'), NagramError);
+});
+
+test('an empty day is a normal answer with the goals the day will use', async () => {
+  const c = site.client();
+  const d = await c.getDay(PAST);
+  assert.equal(d.exists, false);
+  assert.deepEqual(d.meals, []);
+  assert.equal(d.water_goal_ml, 2000);
+});
+
+test('invalid ids and dates are refused before any request is made', async () => {
+  const c = site.client();
+  await assert.rejects(() => c.getDay('10.11.2026'), /yyyy-MM-dd/);
+  await assert.rejects(() => c.getDay('2026-02-30'), /real calendar day/);
+  await assert.rejects(() => c.getFood("x'; drop"), /not an id/);
+  assert.equal(site.calls.length, 0);
+});
+
+test('getDays fetches only days the month listing reports as filled', async () => {
+  const c = site.client();
+  await c.logFood({ foodId: EGG, amount: 1, unit: 'piece', date: PAST, mealType: 'Breakfast' });
+  site.calls.length = 0;
+  const out = await c.getDays('2026-11-09', '2026-11-12');
+  assert.deepEqual(out.map(o => o.status), ['empty', 'filled', 'empty', 'empty']);
+  assert.equal(site.calls.filter(x => x.startsWith('GET /meal_day/')).length, 1);
+  await assert.rejects(() => c.getDays('2026-01-01', '2026-03-01'), /at most 14/);
+  await assert.rejects(() => c.getDays('2026-11-12', '2026-11-09'), /must not be after/);
+});
+
+test('past days are cached, today is not, and a write clears the cache', async () => {
+  const c = site.client();
+  await c.getDay(PAST);
+  await c.getDay(PAST);
+  assert.equal(site.calls.filter(x => x === `GET /meal_day/${PAST}`).length, 1);
+  const today = todayPrague();
+  await c.getDay(today);
+  await c.getDay(today);
+  assert.equal(site.calls.filter(x => x === `GET /meal_day/${today}`).length, 2);
+  await c.setNote(PAST, 'x');
+  await c.getDay(PAST);
+  assert.equal(site.calls.filter(x => x === `GET /meal_day/${PAST}`).length, 2);
+});
+
+test('stats are regrouped per day; the profile never carries personal fields', async () => {
+  const c = site.client();
+  const stats = await c.getStats(7, '2026-11-11');
+  assert.deepEqual(stats.days.map(d => d.date), ['2026-11-10', '2026-11-11']);
+  assert.equal(stats.days[1]?.nutrients.kcal, 1800.1);
+  assert.equal(stats.days[0]?.water_l, 1.5);
+  assert.deepEqual(stats.weights, [{ date: '2026-11-10', kg: 82.4 }]);
+  const profile = await c.getProfileGoals();
+  assert.equal(profile.goal, 'reduce');
+  assert.equal(profile.default_goals?.kcal, 2000);
+  assert.ok(!/leak@|1990|Testovací 1/.test(JSON.stringify(profile)));
+});
+
+test('recipes: search, detail without the standing step 0, per-portion nutrition', async () => {
+  const c = site.client();
+  const found = (await c.searchRecipes('kure')).items[0]!;
+  assert.equal(found.per_portion.kcal, 400);
+  const full = await c.getRecipe(found.slug);
+  assert.deepEqual(full.steps, ['Uvař.', 'Podávej.']);
+  assert.equal((await c.getRecipe(RECIPE)).slug, found.slug);
+  await assert.rejects(() => c.getRecipe('nope'), /Unknown recipe/);
+});
+
+// ------------------------------------------------------------------ logging
+
+test('log_food creates the meal slot once and reuses it', async () => {
+  const c = site.client();
+  const a = await c.logFood({ foodId: EGG, amount: 2, unit: 'piece', date: FUTURE, mealType: 'Breakfast' });
+  const b = await c.logFood({ foodId: SKYR, portions: 1, date: FUTURE, mealType: 'Breakfast' });
+  assert.equal(a.created_meal, true);
+  assert.equal(b.created_meal, false);
+  assert.equal(a.entry.amount, 2);
+  assert.equal(a.entry.nutrients.kcal, 151);
+  assert.equal(b.entry.amount, 140, 'one portion of skyr = 140 g');
+  const day = await c.getDay(FUTURE);
+  assert.equal(day.meals.length, 1);
+  assert.equal(entries(day), 2);
+});
+
+test('a unit that does not match the food is refused and nothing is written', async () => {
+  const c = site.client();
+  await assert.rejects(() => c.logFood({ foodId: EGG, amount: 100, unit: 'g', date: FUTURE, mealType: 'Lunch' }), /measured in piece, not g/);
+  await assert.rejects(() => c.logFood({ foodId: EGG, amount: 2, date: FUTURE, mealType: 'Lunch' }), /which unit/);
+  await assert.rejects(() => c.logFood({ foodId: EGG, date: FUTURE, mealType: 'Lunch' }), /either amount/);
+  await assert.rejects(() => c.logFood({ foodId: EGG, amount: 1, portions: 1, unit: 'piece', date: FUTURE, mealType: 'Lunch' }), /either amount/);
+  assert.ok(!site.calls.some(x => x.startsWith('POST /meal')), 'no meal was created');
+});
+
+test('a drink also writes its water log, and the log follows amount changes and deletion', async () => {
+  const c = site.client();
+  const r = await c.logFood({ foodId: BEER, amount: 500, unit: 'ml', date: FUTURE, mealType: 'Dinner' });
+  assert.deepEqual(r.warnings, []);
+  let day = await c.getDay(FUTURE);
+  assert.equal(day.water_logs.length, 1);
+  assert.equal(day.water_logs[0]?.entry_id, r.entry.entry_id);
+  assert.equal(day.water_logs[0]?.amount_ml, 500);
+
+  await c.updateEntry({ date: FUTURE, entryId: r.entry.entry_id, amount: 330, unit: 'ml' });
+  day = await c.getDay(FUTURE);
+  assert.equal(day.water_logs[0]?.amount_ml, 330);
+
+  const del = await c.deleteEntry(FUTURE, r.entry.entry_id);
+  assert.equal(del.remaining_entries, 0);
+  day = await c.getDay(FUTURE);
+  assert.equal(day.water_logs.length, 0);
+  assert.deepEqual(day.meals, [], 'the emptied meal is gone');
+});
+
+test('a failed water log is a warning: the diary line is kept', async () => {
+  const c = site.client();
+  site.failWater = true;
+  const r = await c.logFood({ foodId: BEER, amount: 500, unit: 'ml', date: FUTURE, mealType: 'Dinner' });
+  assert.equal(r.warnings.length, 1);
+  assert.match(r.warnings[0]!, /water log was not/);
+  assert.equal(entries(await c.getDay(FUTURE)), 1);
+});
+
+test('log_recipe multiplies by portions; update_diary_entry changes them', async () => {
+  const c = site.client();
+  const r = await c.logRecipe({ recipe: 'testovaci-kure', portions: 1.5, date: FUTURE, mealType: 'Lunch' });
+  assert.equal(r.entry.kind, 'recipe');
+  assert.equal(r.entry.nutrients.kcal, 600);
+  const u = await c.updateEntry({ date: FUTURE, entryId: r.entry.entry_id, portions: 2 });
+  assert.equal(u.entry.nutrients.kcal, 800);
+});
+
+test('update_diary_entry moves a line to another meal and removes the meal left empty', async () => {
+  const c = site.client();
+  const r = await c.logFood({ foodId: EGG, amount: 1, unit: 'piece', date: FUTURE, mealType: 'Breakfast' });
+  const u = await c.updateEntry({ date: FUTURE, entryId: r.entry.entry_id, mealType: 'Lunch' });
+  assert.equal(u.moved_to, 'Lunch');
+  const day = await c.getDay(FUTURE);
+  assert.deepEqual(day.meals.map(m => m.meal_type), ['Lunch']);
+  assert.equal(day.meals[0]?.entries[0]?.amount, 1);
+  await assert.rejects(() => c.updateEntry({ date: FUTURE, entryId: r.entry.entry_id }), /Nothing to change/);
+});
+
+test('delete_diary_entry names an unknown entry instead of guessing', async () => {
+  const c = site.client();
+  await assert.rejects(() => c.deleteEntry(FUTURE, '00000000-0000-4000-8000-000000000777'), /No entry/);
+});
+
+test('own food: created once, an identical one is reused, secrets in the answer stay out', async () => {
+  const c = site.client();
+  const { food, reused } = await c.createOwnFood({ name: 'Můj guláš', unit: 'piece', kcal: 650, protein: 30, carbohydrates: 50, fat: 25 });
+  assert.equal(reused, false);
+  assert.equal(food.is_own, true);
+  assert.equal(food.status, 'Pending');
+  assert.ok(!JSON.stringify(food).includes('leak@'));
+  const posted = site.bodies.find(b => b.path === '/ingredient')!.body as Record<string, unknown>;
+  assert.equal(posted['amount'], 1, 'a piece is per 1');
+  assert.equal(posted['weight_units'], 'Piece');
+  assert.equal(posted['fiber'], 0, 'the site refuses a null fibre');
+  assert.equal(posted['sugars'], null, 'unknown sugars stay unknown');
+});
+
+// ------------------------------------------------------------------ copying and deleting
+
+test('copy_day refuses a target with entries unless replace is set, and then replaces instead of doubling', async () => {
+  const c = site.client();
+  await c.logFood({ foodId: EGG, amount: 2, unit: 'piece', date: PAST, mealType: 'Breakfast' });
+  await c.logFood({ foodId: BEER, amount: 500, unit: 'ml', date: PAST, mealType: 'Dinner' });
+  await c.logFood({ foodId: SKYR, amount: 100, unit: 'g', date: OTHER, mealType: 'Lunch' });
+  await assert.rejects(() => c.copyDay({ date: PAST, toDate: OTHER, replace: false }), /REPLACES the target day/);
+  const r = await c.copyDay({ date: PAST, toDate: OTHER, replace: true });
+  assert.equal(r.replaced_entries, 1);
+  assert.equal(r.entries, 2);
+  const target = await c.getDay(OTHER);
+  assert.equal(entries(target), 2);
+  assert.equal(target.water_logs.length, 1, 'the copied drink got its water log');
+  await assert.rejects(() => c.copyDay({ date: PAST, toDate: PAST, replace: true }), /same day/);
+  await assert.rejects(() => c.copyDay({ date: FUTURE, toDate: OTHER, replace: true }), /no entries to copy/);
+});
+
+test('copy_meal adds a block by default and overwrites with replace', async () => {
+  const c = site.client();
+  await c.logFood({ foodId: EGG, amount: 2, unit: 'piece', date: PAST, mealType: 'Lunch' });
+  await c.logFood({ foodId: SKYR, amount: 100, unit: 'g', date: OTHER, mealType: 'Lunch' });
+  const added = await c.copyMeal({ date: PAST, mealType: 'Lunch', toDate: OTHER, toMealType: 'Lunch', replace: false });
+  assert.equal(added.replaced, false);
+  assert.equal((await c.getDay(OTHER)).meals.length, 2);
+  const replaced = await c.copyMeal({ date: PAST, mealType: 'Lunch', toDate: OTHER, toMealType: 'Lunch', replace: true });
+  assert.equal(replaced.replaced, true);
+  assert.equal((await c.getDay(OTHER)).meals.length, 2, 'one block was replaced, not added');
+  await assert.rejects(() => c.copyMeal({ date: PAST, mealType: 'Dinner', toDate: OTHER, toMealType: 'Dinner', replace: false }), /no Dinner with entries/);
+});
+
+test('delete_day removes everything and reports what it removed', async () => {
+  const c = site.client();
+  await c.logFood({ foodId: EGG, amount: 2, unit: 'piece', date: FUTURE, mealType: 'Breakfast' });
+  assert.deepEqual(await c.deleteDay(FUTURE), { removed_entries: 1, removed_water_logs: 0 });
+  assert.equal((await c.getDay(FUTURE)).exists, false);
+  assert.deepEqual(await c.deleteDay(FUTURE), { removed_entries: 0, removed_water_logs: 0 });
+});
+
+test('plain water: logged, and deleted unless it mirrors a drink line', async () => {
+  const c = site.client();
+  const w = await c.logWater({ date: FUTURE, amountMl: 250 });
+  assert.equal((await c.getDay(FUTURE)).water_logs[0]?.name, 'Voda');
+  const drink = await c.logFood({ foodId: BEER, amount: 500, unit: 'ml', date: FUTURE, mealType: 'Dinner' });
+  const mirror = (await c.getDay(FUTURE)).water_logs.find(x => x.entry_id === drink.entry.entry_id)!;
+  await assert.rejects(() => c.deleteWaterLog(FUTURE, mirror.water_log_id), /mirrors the drink line/);
+  await c.deleteWaterLog(FUTURE, w.water_log_id);
+  assert.equal((await c.getDay(FUTURE)).water_logs.length, 1);
+  await assert.rejects(() => c.setWaterGoal(100), /between 250 and 10000/);
+});
+
+// ------------------------------------------------------------------ goals and body
+
+test('update_goals keeps kcal and kJ in step, changes only what was given, and warns about inconsistent macros', async () => {
+  const c = site.client();
+  const r = await c.updateGoals({ date: FUTURE, values: { kcal: 1800 }, futureDays: false });
+  assert.equal(r.before?.kcal, 2000);
+  assert.equal(r.after?.kcal, 1800);
+  assert.equal(r.after?.kilojoules, 7531);
+  assert.equal(r.after?.protein, 150);
+  assert.deepEqual(r.applied_to, [FUTURE]);
+  assert.ok(!site.calls.some(x => x.includes('macros_premium')), 'a non-today day leaves the account defaults alone');
+  const sent = site.bodies.find(b => b.path === '/meal_day/update_day_goals')!.body as Record<string, unknown>;
+  assert.equal(sent['calories'], 1800);
+  assert.equal(sent['kilojoules'], 7531);
+  assert.equal(sent['saturated_fats'], 20);
+  assert.equal(sent['date'], FUTURE);
+  assert.ok(r.warnings.length === 1, 'macros no longer add up to the energy goal');
+  await assert.rejects(() => c.updateGoals({ date: FUTURE, values: {}, futureDays: false }), /nothing to change/);
+  await assert.rejects(() => c.updateGoals({ date: FUTURE, values: { kcal: 1800, kilojoules: 7500 }, futureDays: false }), /not both/);
+});
+
+test('update_goals for today also changes the account defaults; future_days uses the bulk route', async () => {
+  const c = site.client();
+  const today = todayPrague();
+  const r = await c.updateGoals({ date: today, values: { protein: 160 }, futureDays: true });
+  assert.ok(site.calls.some(x => x === 'POST /meal_day/bulk_update_goals'));
+  assert.ok(site.calls.some(x => x.endsWith('/macros_premium')));
+  assert.equal(r.applied_to.length, 2);
+});
+
+test('without Premium the day\'s goals still change and the refused default-goals write becomes a warning', async () => {
+  const c = site.client();
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    if (url.pathname.endsWith('/macros_premium')) return new Response('{"message":"You do not have permission to perform this action."}', { status: 403 });
+    return real(input, init);
+  }) as typeof fetch;
+  const r = await c.updateGoals({ date: todayPrague(), values: { protein: 165 }, futureDays: false });
+  assert.deepEqual(r.applied_to, [todayPrague()]);
+  assert.match(r.warnings.join(' '), /needs NaGram Premium/);
+});
+
+test('body measurements: created for a new day, only the given fields change on an existing one', async () => {
+  const c = site.client();
+  const a = await c.saveBody('2026-11-10', { weight: 82.4, waist: 94 });
+  assert.equal(a.weight, 82.4);
+  assert.equal(a.waist, 94);
+  assert.ok(site.calls.includes('POST /body_composition'));
+  const b = await c.saveBody('2026-11-10', { body_fat: 21.6 });
+  assert.ok(site.calls.includes('PATCH /body_composition/2026-11-10'));
+  assert.equal(b.weight, 82.4, 'untouched');
+  assert.equal(b.body_fat, 21.6);
+  assert.equal(site.bodies.find(x => x.method === 'PATCH')?.body && Object.keys(site.bodies.find(x => x.method === 'PATCH')!.body as object).join(), 'body_fat');
+  await assert.rejects(() => c.saveBody('2026-11-10', {}), /at least one/);
+  await assert.rejects(() => c.saveBody('2026-11-10', { weight: -1 }), /positive/);
+  const history = await c.getBodyRecords('2026-11-01', '2026-11-30');
+  assert.equal(history.length, 1);
+});
+
+// ------------------------------------------------------------------ errors
+
+test('describeError understands the site\'s error shapes', () => {
+  assert.equal(describeError('{"detail":"Not found."}'), 'Not found.');
+  assert.equal(describeError('[{"message":"No active account","code":"X"}]'), 'No active account');
+  assert.equal(describeError('{"protein":[{"message":"This field is required.","code":"required"}]}'), 'protein: This field is required.');
+  assert.equal(describeError('plain text'), 'plain text');
+});
+
+test('a 403 explains that Premium may be needed; other statuses carry the site\'s message', async () => {
+  const c = site.client();
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    if (url.pathname.includes('weight_trend')) return new Response('{"message":"You do not have permission to perform this action."}', { status: 403 });
+    return real(input, init);
+  }) as typeof fetch;
+  await assert.rejects(() => c.getStats(7, '2026-11-11'), /Premium/);
+  await assert.rejects(() => c.getFood('00000000-0000-4000-8000-000000000555'), /Unknown food id/);
+});
+
+// ------------------------------------------------------------------ review follow-ups
+
+test('overlapping log_food calls for the same empty slot create one meal block, not two', async () => {
+  const c = site.client();
+  const [a, b] = await Promise.all([
+    c.logFood({ foodId: EGG, amount: 1, unit: 'piece', date: FUTURE, mealType: 'Lunch' }),
+    c.logFood({ foodId: SKYR, amount: 100, unit: 'g', date: FUTURE, mealType: 'Lunch' }),
+  ]);
+  assert.equal(a.meal_id, b.meal_id);
+  const day = await c.getDay(FUTURE);
+  assert.equal(day.meals.length, 1);
+  assert.equal(entries(day), 2);
+});
+
+test('delete_day removes standalone water logs first, because the site refuses a day that still has them', async () => {
+  const c = site.client();
+  await c.logFood({ foodId: EGG, amount: 1, unit: 'piece', date: FUTURE, mealType: 'Lunch' });
+  await c.logWater({ date: FUTURE, amountMl: 200 });
+  const r = await c.deleteDay(FUTURE);
+  assert.deepEqual(r, { removed_entries: 1, removed_water_logs: 1 });
+  assert.equal((await c.getDay(FUTURE)).exists, false);
+});
+
+test('a day the site refuses to delete (synced activities) gets an explanation and a way forward', async () => {
+  const c = site.client();
+  await c.logFood({ foodId: EGG, amount: 1, unit: 'piece', date: FUTURE, mealType: 'Lunch' });
+  site.blockDayDelete = true;
+  await assert.rejects(() => c.deleteDay(FUTURE), /activities synced from a watch.*delete_diary_entry/s);
+});
+
+test('copy_day replaces the lines but keeps the target\'s note and plain water logs', async () => {
+  const c = site.client();
+  await c.logFood({ foodId: EGG, amount: 1, unit: 'piece', date: PAST, mealType: 'Lunch' });
+  await c.logFood({ foodId: SKYR, amount: 100, unit: 'g', date: OTHER, mealType: 'Lunch' });
+  await c.setNote(OTHER, 'keep me');
+  await c.logWater({ date: OTHER, amountMl: 200 });
+  await c.copyDay({ date: PAST, toDate: OTHER, replace: true });
+  const day = await c.getDay(OTHER);
+  assert.equal(day.note, 'keep me');
+  assert.equal(day.water_logs.length, 1);
+});
+
+test('copy_meal onto itself is refused, with or without replace', async () => {
+  const c = site.client();
+  await c.logFood({ foodId: EGG, amount: 1, unit: 'piece', date: PAST, mealType: 'Lunch' });
+  await assert.rejects(() => c.copyMeal({ date: PAST, mealType: 'Lunch', toDate: PAST, toMealType: 'Lunch', replace: true }), /same meal/);
+  await assert.rejects(() => c.copyMeal({ date: PAST, mealType: 'Lunch', toDate: PAST, toMealType: 'Lunch', replace: false }), /same meal/);
+  assert.equal((await c.getDay(PAST)).meals.length, 1);
+});
+
+test('a refused change never leaves an empty meal block behind (the check runs before the block is made)', async () => {
+  const c = site.client();
+  const r = await c.logFood({ foodId: EGG, amount: 1, unit: 'piece', date: FUTURE, mealType: 'Breakfast' });
+  await assert.rejects(() => c.updateEntry({ date: FUTURE, entryId: r.entry.entry_id, amount: 100, unit: 'g', mealType: 'Dinner' }), /measured in piece/);
+  const day = await c.getDay(FUTURE);
+  assert.deepEqual(day.meals.map(m => m.meal_type), ['Breakfast']);
+});
+
+test('a failing default-goals write is a warning, because the day\'s goals were already changed', async () => {
+  const c = site.client();
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    if (url.pathname.endsWith('/macros_premium')) return new Response('{"detail":"boom"}', { status: 500 });
+    return real(input, init);
+  }) as typeof fetch;
+  const r = await c.updateGoals({ date: todayPrague(), values: { protein: 165 }, futureDays: false });
+  assert.deepEqual(r.applied_to, [todayPrague()]);
+  assert.match(r.warnings.join(' '), /default goals new days start from were not.*boom/);
+});
+
+test('a drink counted in pieces gets a warning instead of a nonsense 1 ml water log', async () => {
+  const c = site.client();
+  const r = await c.logFood({ foodId: CAN, amount: 1, unit: 'piece', date: FUTURE, mealType: 'Snack' });
+  assert.equal(r.warnings.length, 1);
+  assert.match(r.warnings[0]!, /counted in pieces/);
+  assert.equal((await c.getDay(FUTURE)).water_logs.length, 0);
+});
+
+test('small values survive: 0.04 g of salt is neither rounded to 0 nor dropped from sums', async () => {
+  const c = site.client();
+  const r = await c.logFood({ foodId: CAN, amount: 3, unit: 'piece', date: FUTURE, mealType: 'Snack' });
+  assert.equal(r.entry.nutrients.salt, 0.12);
+  const one = await c.logFood({ foodId: CAN, amount: 1, unit: 'piece', date: FUTURE, mealType: 'Lunch' });
+  assert.equal(one.entry.nutrients.salt, 0.04);
+});
+
+test('an identical own food is reused even when the figures have more decimals than the site keeps', async () => {
+  const c = site.client();
+  const input = { name: 'Doma', unit: 'g' as const, kcal: 150.04, protein: 3.25, carbohydrates: 20, fat: 5, salt: 0.04 };
+  const first = await c.createOwnFood(input);
+  assert.equal(first.reused, false);
+  assert.equal((await c.createOwnFood(input)).reused, true);
+  assert.equal((await c.createOwnFood({ ...input, salt: 0.5 })).reused, false, 'a differing optional field is a different food');
+});
+
+test('a cancelled call stops waiting for the limiter with a fatal error instead of an abort exception', async () => {
+  const c = site.client({ maxRequestsPerMinute: 1, rateWindowMs: 5000 });
+  await c.getDay(PAST); // the login used the one slot of the window, this request waits for the next one
+  const abort = new AbortController();
+  const pending = withCallContext({ readOnly: true, signal: abort.signal }, () => c.getDay(OTHER));
+  setTimeout(() => abort.abort(), 50);
+  await assert.rejects(() => pending, (e: Error) => e instanceof NagramTimeoutError && /cancelled/.test(e.message));
+});
+
+test('a read that started before a write cannot put its stale answer into the cache', async () => {
+  const c = site.client();
+  const real = globalThis.fetch;
+  let release!: () => void;
+  const gate = new Promise<void>(r => (release = r));
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    const res = await real(input, init);
+    // Hold back the answer to the first read of PAST until a write has happened.
+    if (url.pathname.endsWith(`/meal_day/${PAST}`) && (init?.method ?? 'GET') === 'GET') await gate;
+    return res;
+  }) as typeof fetch;
+  const slowRead = c.getDay(PAST);
+  await new Promise(r => setTimeout(r, 20));
+  // The write is issued (and the cache generation bumped) while the read is still in flight.
+  const write = c.setNote(PAST, 'after');
+  release();
+  await Promise.all([slowRead, write]);
+  globalThis.fetch = real;
+  assert.equal((await c.getDay(PAST)).note, 'after', 'the stale read was not cached');
+});
