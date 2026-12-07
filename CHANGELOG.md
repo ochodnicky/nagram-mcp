@@ -9,6 +9,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Own recipes ("Vytvořit recept" / "Mnou vytvořené"): `list_my_recipes`, `create_my_recipe`, `update_my_recipe`, `delete_my_recipe`. Ingredient quantities are for the whole recipe (the site stores them per portion); they are validated before anything is written. 40 tools in total.
 - `create_my_meal`, `save_meal_from_diary` and `delete_my_meal`: create and remove saved meals ("moje jídla") from foods and amounts, with a free-text description for preparation steps. 36 tools in total.
 
 ### Fixed

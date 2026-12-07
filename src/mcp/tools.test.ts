@@ -46,6 +46,7 @@ const EXPECTED = [
   'update_diary_entry', 'delete_diary_entry', 'copy_meal', 'copy_day', 'delete_day', 'set_day_note',
   'log_water', 'delete_water_log', 'set_water_goal', 'log_body_measurements', 'get_goals', 'update_goals',
   'search_recipes', 'get_recipe', 'list_favorite_recipes', 'set_favorite_recipe',
+  'list_my_recipes', 'create_my_recipe', 'update_my_recipe', 'delete_my_recipe',
 ];
 
 test('every tool is registered, with an input schema and a description', () => {
@@ -57,9 +58,9 @@ test('every tool is registered, with an input schema and a description', () => {
 });
 
 test('annotations: reads are read-only, deleting and replacing tools are destructive, adding ones are not', () => {
-  const READS = ['search_food', 'get_food', 'find_food_by_barcode', 'list_my_foods', 'list_my_meals', 'get_day', 'get_diary_range', 'get_nutrient_ranking', 'get_stats_range', 'get_body_history', 'export_diary_csv', 'get_goals', 'search_recipes', 'get_recipe', 'list_favorite_recipes'];
-  const DESTRUCTIVE = ['update_diary_entry', 'delete_diary_entry', 'copy_meal', 'copy_day', 'delete_day', 'set_day_note', 'delete_water_log', 'set_water_goal', 'log_body_measurements', 'update_goals', 'delete_my_meal'];
-  const ADDING = ['log_food', 'log_custom_food', 'log_recipe', 'log_my_meal', 'create_my_meal', 'save_meal_from_diary', 'log_water', 'create_own_food', 'set_favorite_food', 'set_favorite_recipe'];
+  const READS = ['search_food', 'get_food', 'find_food_by_barcode', 'list_my_foods', 'list_my_meals', 'get_day', 'get_diary_range', 'get_nutrient_ranking', 'get_stats_range', 'get_body_history', 'export_diary_csv', 'get_goals', 'search_recipes', 'get_recipe', 'list_favorite_recipes', 'list_my_recipes'];
+  const DESTRUCTIVE = ['update_diary_entry', 'delete_diary_entry', 'copy_meal', 'copy_day', 'delete_day', 'set_day_note', 'delete_water_log', 'set_water_goal', 'log_body_measurements', 'update_goals', 'delete_my_meal', 'update_my_recipe', 'delete_my_recipe'];
+  const ADDING = ['log_food', 'log_custom_food', 'log_recipe', 'log_my_meal', 'create_my_meal', 'save_meal_from_diary', 'create_my_recipe', 'log_water', 'create_own_food', 'set_favorite_food', 'set_favorite_recipe'];
   for (const name of READS) {
     assert.equal(tools.get(name)?.config.annotations?.['readOnlyHint'], true, name);
     assert.equal(tools.get(name)?.config.annotations?.['destructiveHint'], false, name);
@@ -234,4 +235,36 @@ test('create_my_meal refuses an empty or oversized list at the schema', () => {
   const schema = tools.get('create_my_meal')!.config.inputSchema!;
   assert.equal(schema.safeParse({ name: 'X', meal_type: 'Lunch', items: [] }).success, false);
   assert.equal(schema.safeParse({ name: 'X', meal_type: 'Lunch', items: [{ food_id: 'a', amount: 1, unit: 'g' }] }).success, true);
+});
+
+test('own recipes end to end through the tools: create, list, log, update, delete', async () => {
+  const created = await ok('create_my_recipe', {
+    name: 'Moje vejce', portions: 2, time_minutes: 15,
+    ingredients: [{ food_id: EGG, amount: 4, unit: 'piece' }], steps: ['Uvař.', 'Podávej.'], difficulty: 'Easy', meal_types: ['Lunch'],
+  });
+  const slug = created['created'].slug;
+  assert.equal(created['created'].status, 'Pending');
+  assert.equal(created['created'].nutrition_per_portion.kcal, 151);
+  assert.deepEqual(created['created'].steps, ['Uvař.', 'Podávej.']);
+  assert.equal(created['created'].ingredients[0].amount_per_portion, 2);
+  assert.equal((await ok('list_my_recipes'))['total'], 1);
+  const logged = await ok('log_recipe', { recipe: slug, portions: 1, meal_type: 'Lunch', date: FUTURE });
+  assert.equal(logged['logged'].nutrients.kcal, 151);
+  const updated = await ok('update_my_recipe', { recipe: slug, name: 'Přejmenované', time_minutes: 25 });
+  assert.equal(updated['updated'].name, 'Přejmenované');
+  const bad = await call('update_my_recipe', { recipe: slug, portions: 3 });
+  assert.equal(bad.isError, true);
+  await ok('delete_my_recipe', { recipe: slug });
+  assert.equal((await ok('list_my_recipes'))['total'], 0);
+  assert.equal((await ok('get_day', { date: FUTURE }))['entry_count'], 1, 'logged lines stay');
+});
+
+test('recipe input schemas reject what the site would refuse', () => {
+  const schema = tools.get('create_my_recipe')!.config.inputSchema!;
+  const ok1 = { name: 'X', portions: 2, time_minutes: 10, ingredients: [{ food_id: 'a', amount: 1, unit: 'g' }], steps: ['a'] };
+  assert.equal(schema.safeParse(ok1).success, true);
+  assert.equal(schema.safeParse({ ...ok1, difficulty: 'Hard' }).success, false);
+  assert.equal(schema.safeParse({ ...ok1, portions: 1.5 }).success, false);
+  assert.equal(schema.safeParse({ ...ok1, steps: [] }).success, false);
+  assert.equal(schema.safeParse({ ...ok1, ingredients: [{ food_id: 'a', amount: 1 }] }).success, false);
 });

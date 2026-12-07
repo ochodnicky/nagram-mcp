@@ -610,3 +610,85 @@ test('delete_my_meal deletes only saved meals, never a meal of a diary day', asy
   assert.deepEqual(await c.deleteSavedMeal(saved.meal_id), { name: 'Vejce' });
   assert.equal(site.saved.length, 0);
 });
+
+// ------------------------------------------------------------------ own recipes
+
+const RECIPE_INPUT = {
+  name: 'Moje vejce',
+  portions: 2,
+  timeMinutes: 15,
+  ingredients: [{ foodId: EGG, amount: 4, unit: 'piece' as const }, { foodId: SKYR, amount: 200, unit: 'g' as const }],
+  steps: ['Uvař vejce.', '  ', 'Podávej se skyrem.'],
+};
+
+test('create_my_recipe sends whole-recipe quantities, the portion note as step 0 and drops blank steps', async () => {
+  const c = site.client();
+  const r = await c.createRecipe({ ...RECIPE_INPUT, difficulty: 'Medium', mealTypes: ['Lunch'], restingMinutes: 5 });
+  const sent = site.bodies.find(b => b.path === '/recipe' && b.method === 'POST')!.body as Record<string, any>;
+  assert.equal(sent['portion_size'], 2);
+  assert.equal(sent['ingredients'][0].amount, '4.00');
+  assert.equal(sent['ingredients'][1].amount, '200.00');
+  assert.equal(sent['ingredients'][0].segment, 'Main');
+  assert.deepEqual(Object.keys(sent['steps']), ['0', '1', '2']);
+  assert.equal(sent['steps']['0'].step_text, 'Ideální počet porcí 2.');
+  assert.equal(sent['steps']['1'].step_title, '1. Krok', 'every step has a title: the site refuses a change without');
+  assert.equal(sent['steps']['2'].step_title, '2. Krok');
+  assert.equal(sent['difficulty'], 'Medium');
+  assert.equal(sent['resting_time'], 5);
+  assert.equal(r.status, 'Pending');
+  assert.equal(r.per_portion.kcal, Math.round((4 * 75.5 + 200 * 0.6) / 2 * 10) / 10 - 0, 'nutrition per portion');
+  assert.deepEqual(r.steps, ['Uvař vejce.', 'Podávej se skyrem.']);
+  assert.equal(r.ingredients[0]?.amount, 2, 'stored per portion');
+  assert.equal(r.ingredients[0]?.food_id, EGG);
+  assert.ok(!JSON.stringify(r).includes('leak@'));
+});
+
+test('create_my_recipe checks everything before writing anything', async () => {
+  const c = site.client();
+  await assert.rejects(() => c.createRecipe({ ...RECIPE_INPUT, ingredients: [{ foodId: EGG, amount: 4, unit: 'g' }] }), /measured in piece, not g/);
+  await assert.rejects(() => c.createRecipe({ ...RECIPE_INPUT, steps: [' '] }), /at least one step/);
+  await assert.rejects(() => c.createRecipe({ ...RECIPE_INPUT, ingredients: [] }), /at least one ingredient/);
+  await assert.rejects(() => c.createRecipe({ ...RECIPE_INPUT, portions: 0 }), /portions/);
+  await assert.rejects(() => c.createRecipe({ ...RECIPE_INPUT, name: ' ' }), /name/);
+  assert.ok(!site.calls.some(x => x === 'POST /recipe'));
+});
+
+test('list_my_recipes shows only own recipes; an own Pending recipe can be logged, a catalogue one cannot be changed or deleted', async () => {
+  const c = site.client();
+  const r = await c.createRecipe(RECIPE_INPUT);
+  const mine = await c.listMyRecipes(20, 0);
+  assert.deepEqual(mine.items.map(x => x.name), ['Moje vejce']);
+  const logged = await c.logRecipe({ recipe: r.slug, portions: 1, date: FUTURE, mealType: 'Dinner' });
+  assert.equal(logged.entry.kind, 'recipe');
+  await assert.rejects(() => c.updateRecipe(RECIPE, { name: 'x' }), /not one of your own recipes/);
+  await assert.rejects(() => c.deleteRecipe('testovaci-kure'), /not one of your own recipes/);
+  assert.equal(site.recipes[RECIPE]!['name'], 'Testovací kuře', 'the catalogue recipe is untouched');
+});
+
+test('update_my_recipe changes only what is given, and ingredients need portions with them', async () => {
+  const c = site.client();
+  const r = await c.createRecipe(RECIPE_INPUT);
+  const renamed = await c.updateRecipe(r.slug, { name: 'Nové jméno', timeMinutes: 30 });
+  assert.equal(renamed.name, 'Nové jméno');
+  assert.equal(renamed.time_minutes, 30);
+  assert.deepEqual(renamed.steps, ['Uvař vejce.', 'Podávej se skyrem.'], 'steps kept');
+  assert.equal(renamed.ingredients.length, 2, 'ingredients kept');
+  assert.equal(renamed.ingredients[0]?.amount, 2, 'quantity per portion unchanged');
+  const sent = site.bodies.filter(b => b.method === 'PATCH' && b.path.startsWith('/recipe/')).at(-1)!.body as Record<string, any>;
+  assert.equal(sent['ingredients'][0].amount, '4.00', 'the whole-recipe quantity is sent again');
+  await assert.rejects(() => c.updateRecipe(r.slug, { portions: 4 }), /together/);
+  await assert.rejects(() => c.updateRecipe(r.slug, { ingredients: RECIPE_INPUT.ingredients }), /together/);
+  await assert.rejects(() => c.updateRecipe(r.slug, {}), /Nothing to change/);
+  const bigger = await c.updateRecipe(r.recipe_id, { portions: 4, ingredients: [{ foodId: EGG, amount: 8, unit: 'piece' }], steps: ['Jen vejce.'] });
+  assert.equal(bigger.ideal_portions, 4);
+  assert.deepEqual(bigger.steps, ['Jen vejce.']);
+  assert.equal(bigger.ingredients.length, 1);
+});
+
+test('delete_my_recipe removes an own recipe by id or slug', async () => {
+  const c = site.client();
+  const r = await c.createRecipe(RECIPE_INPUT);
+  assert.deepEqual(await c.deleteRecipe(r.slug), { name: 'Moje vejce' });
+  assert.equal((await c.listMyRecipes(20, 0)).total, 0);
+  await assert.rejects(() => c.deleteRecipe(r.recipe_id), /not one of your own recipes/);
+});

@@ -94,6 +94,10 @@ export class FakeSite {
   savedNames = new Map<string, { name: string; description: string }>();
   /** Catalogue foods plus any own foods created during the test. */
   foods: Record<string, Record<string, unknown>> = { ...FOODS };
+  /** Catalogue recipes plus the user's own (marked with `own`). */
+  recipes: Record<string, Record<string, unknown>> = { ...RECIPES };
+  /** Deleted recipes: diary lines logged from them keep their values (observed on the real site). */
+  private archived: Record<string, Record<string, unknown>> = {};
 
   install(): void {
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -132,7 +136,7 @@ export class FakeSite {
   }
 
   private recipeLine(item: SiteItem): Record<string, unknown> {
-    const r = RECIPES[item.recipe_guid ?? ''] as Record<string, unknown>;
+    const r = (this.recipes[item.recipe_guid ?? ''] ?? this.archived[item.recipe_guid ?? '']) as Record<string, unknown>;
     const k = item.portion_size ?? 1;
     const scale = (v: unknown) => Math.round(Number(v) * k * 10) / 10;
     return {
@@ -154,6 +158,27 @@ export class FakeSite {
     return {
       guid: d.guid, date, calories_burned: null, basal_calories: null, meals: d.meals.map(m => this.mealOut(m)), day_goals: this.goals, note: d.note, water_intake_goal: 2000,
       water_intake_logs: d.water, activity_logs: [], weight: null,
+    };
+  }
+
+  /** An own recipe the way the site stores it: quantities per portion, nutrition per portion. */
+  private buildRecipe(cur: Record<string, unknown> | null, body: Record<string, unknown>): Record<string, unknown> {
+    const portions = Number(body['portion_size']);
+    const ingredients = (body['ingredients'] as Array<Record<string, unknown>>).map(i => {
+      const food = this.foods[String(i['ingredient'])] as Record<string, unknown>;
+      const perPortion = Number(i['amount']) / portions;
+      const k = perPortion / Number(food['amount']);
+      const scale = (v: unknown) => (v === null ? null : Math.round(Number(v) * k * 10) / 10);
+      return { guid: nextId(), name: food['name'], ingredient: food['guid'], amount: perPortion.toFixed(2), weight_units: food['weight_units'], count_macros: i['count_macros'], macros: { calories: scale(food['calories']), protein: scale(food['protein']) }, segment: i['segment'] };
+    });
+    const sum = (key: string) => Math.round(ingredients.reduce((s, i) => s + Number((i.macros as Record<string, unknown>)[key] ?? 0), 0) * 10) / 10;
+    const guid = (cur?.['guid'] as string | undefined) ?? nextId();
+    return {
+      guid, slug: cur?.['slug'] ?? `${String(body['name']).toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${guid.slice(-8)}`, name: body['name'], status: 'Pending', own: true,
+      portion_size: portions, time_minutes: body['time_minutes'], resting_time: body['resting_time'] ?? null, difficulty: body['difficulty'] ?? 'Easy', cooking_type: body['cooking_type'] ?? 'Warm',
+      meal_types: body['meal_types'] ?? [], no_side_dish: body['no_side_dish'] ?? false, diet_types: ['Without restrictions'], steps: body['steps'], ingredients,
+      calories_in_total: String(sum('calories')), protein_in_total: String(sum('protein')), carbohydrates_in_total: '0', fat_in_total: '0', fiber_in_total: '0', sugars_in_total: '0', saturated_fats_in_total: '0', salt_in_total: '0',
+      creator: { email: 'leak@example.invalid' },
     };
   }
 
@@ -218,10 +243,38 @@ export class FakeSite {
       const own = Object.values(this.foods).filter(f => f['is_own'] === true && String(f['name']).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().includes(q));
       return json({ count: own.length, results: own });
     }
-    if (path === '/recipe' && method === 'GET') return json({ count: 1, results: [RECIPES[RECIPE]] });
+    if (path === '/recipe' && method === 'GET') {
+      if (url.searchParams.get('creator')) {
+        const own = Object.values(this.recipes).filter(r => r['own'] === true).reverse();
+        return json({ count: own.length, results: own });
+      }
+      return json({ count: 1, results: [RECIPES[RECIPE]] });
+    }
+    if (path === '/recipe' && method === 'POST') {
+      const missing = ['steps', 'portion_size', 'time_minutes', 'ingredients'].filter(k => body[k] === undefined || (Array.isArray(body[k]) && (body[k] as unknown[]).length === 0));
+      if (!body['name'] || missing.length) return json(Object.fromEntries([...(body['name'] ? [] : ['name']), ...missing].map(k => [k, [{ message: 'This field is required.', code: 'required' }]])), 400);
+      if (body['difficulty'] !== undefined && !['Easy', 'Medium', 'Difficult'].includes(String(body['difficulty']))) return json({ difficulty: [{ message: `"${body['difficulty']}" is not a valid choice.`, code: 'invalid_choice' }] }, 400);
+      const recipe = this.buildRecipe(null, body);
+      this.recipes[recipe['guid'] as string] = recipe;
+      return json(recipe, 201);
+    }
+    if ((m = /^\/recipe\/([^/]+)$/.exec(path)) && (method === 'PATCH' || method === 'DELETE')) {
+      const cur = Object.values(this.recipes).find(r => (r['guid'] === m![1] || r['slug'] === m![1]) && r['own'] === true);
+      if (!cur) return json({ detail: 'No Recipe matches the given query.' }, 404);
+      if (method === 'DELETE') {
+        this.archived[cur['guid'] as string] = cur;
+        delete this.recipes[cur['guid'] as string];
+        return json(null, 204);
+      }
+      const steps = Object.entries(body['steps'] as Record<string, { step_title: string | null }>);
+      if (steps.some(([k, v]) => k !== '0' && !v.step_title)) return json([{ message: 'Incorrect recipe steps format', code: 'INCORRECT_STEPS_FORMAT' }], 400);
+      const updated = this.buildRecipe(cur, body);
+      this.recipes[updated['guid'] as string] = updated;
+      return json(updated);
+    }
     if (path === '/recipe/favorites') return json({ count: 1, results: [RECIPES[RECIPE]] });
     if ((m = /^\/recipe\/([^/]+)$/.exec(path)) && method === 'GET') {
-      const r = Object.values(RECIPES).find(x => x['slug'] === m![1] || x['guid'] === m![1]);
+      const r = Object.values(this.recipes).find(x => x['slug'] === m![1] || x['guid'] === m![1]);
       return r ? json(r) : json({ detail: 'Not found.' }, 404);
     }
     if (path === '/meal_day' && method === 'GET') {

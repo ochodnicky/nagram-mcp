@@ -111,7 +111,9 @@ const testDay2 = shiftDate(testDay, 1);
 console.log(`test days: ${testDay} and ${testDay2}`);
 
 let ownFoodId = null;
+let ownName = '';
 let savedMealId = null;
+let ownRecipeId = null;
 // Ctrl-C must not leave the test days behind: turn it into a normal exception path so `finally` runs.
 process.on('SIGINT', () => {
   interrupted = true;
@@ -170,10 +172,11 @@ try {
   ok('plain water log deleted', !(await client.getDay(testDay)).water_logs.some(x => x.water_log_id === w.water_log_id));
 
   section('Own food, recipe, note');
-  const created = await client.createOwnFood({ name: 'ZZ nagram-mcp smoke test', unit: 'piece', kcal: 100, protein: 5, carbohydrates: 10, fat: 2 });
+  ownName = `ZZ nagram-mcp smoke ${Date.now()}`;
+  const created = await client.createOwnFood({ name: ownName, unit: 'piece', kcal: 100, protein: 5, carbohydrates: 10, fat: 2 });
   ownFoodId = created.food.food_id;
   ok('own food created', created.food.is_own && !created.reused, `${created.food.status}`);
-  ok('an identical own food is reused', (await client.createOwnFood({ name: 'zz NAGRAM-mcp smoke test', unit: 'piece', kcal: 100, protein: 5, carbohydrates: 10, fat: 2 })).reused);
+  ok('an identical own food is reused', (await client.createOwnFood({ name: ownName.toUpperCase(), unit: 'piece', kcal: 100, protein: 5, carbohydrates: 10, fat: 2 })).reused);
   const custom = await client.logFood({ foodId: ownFoodId, amount: 1, unit: 'piece', date: testDay, mealType: 'Snack' });
   ok('own food logged', custom.entry.nutrients.kcal === 100);
   const lr = await client.logRecipe({ recipe: recipe.recipe_id, portions: 1.5, date: testDay, mealType: 'Dinner' });
@@ -197,6 +200,32 @@ try {
     const del = await client.deleteSavedMeal(savedMealId);
     savedMealId = null;
     ok('and deleted again, the logged lines stay', del.name === 'ZZ nagram-mcp smoke meal' && (await client.listSavedMeals(50, 0)).total === before && (await client.getDay(testDay)).meals.some(m => m.meal_type === 'Late_snack'));
+  }
+
+  section('Own recipes');
+  // Catalogue foods only: a food that was ever used in a recipe can no longer be deleted by the site, so an own test food must not be.
+  const gramFood = eggs.items.find(f => f.unit === 'g');
+  if (eggForMeal && gramFood) {
+    const beforeR = (await client.listMyRecipes(50, 0)).total;
+    const rec = await client.createRecipe({ name: 'ZZ nagram-mcp smoke recipe', portions: 2, timeMinutes: 10, ingredients: [{ foodId: eggForMeal.food_id, amount: 4, unit: 'piece' }, { foodId: gramFood.food_id, amount: 200, unit: 'g' }], steps: ['Step one.', 'Step two.'], difficulty: 'Easy', mealTypes: ['Lunch'] });
+    ownRecipeId = rec.recipe_id;
+    ok('recipe created: per-portion nutrition, steps kept', rec.ideal_portions === 2 && rec.steps.length === 2 && rec.ingredients.length === 2 && rec.per_portion.kcal > 0, `${rec.per_portion.kcal} kcal/portion, ${rec.status}`);
+    ok('it shows under "mine"', (await client.listMyRecipes(50, 0)).total === beforeR + 1);
+    ok('catalogue search does not show it (Pending)', !(await client.searchRecipes('ZZ nagram-mcp smoke', 5)).items.some(r => r.recipe_id === ownRecipeId));
+    const lr1 = await client.logRecipe({ recipe: rec.slug, portions: 1, date: testDay, mealType: 'Dinner' });
+    ok('it can be logged', lr1.entry.nutrients.kcal === rec.per_portion.kcal);
+    const up = await client.updateRecipe(rec.slug, { name: 'ZZ nagram-mcp smoke recipe 2', timeMinutes: 20 });
+    ok('renaming keeps ingredients and steps', up.name.endsWith('recipe 2') && up.ingredients.length === 2 && up.steps.length === 2 && up.time_minutes === 20);
+    let refusedCat = false;
+    try {
+      await client.deleteRecipe(rs.items[0].slug);
+    } catch {
+      refusedCat = true;
+    }
+    ok('a catalogue recipe cannot be deleted', refusedCat);
+    await client.deleteRecipe(rec.slug);
+    ownRecipeId = null;
+    ok('deleted again, the logged line stays', (await client.listMyRecipes(50, 0)).total === beforeR && (await client.getDay(testDay)).meals.some(m => m.meal_type === 'Dinner' && m.entries.some(e => e.kind === 'recipe')));
   }
 
   section('Copy');
@@ -227,6 +256,13 @@ try {
       ok(`delete ${d}`, false, String(e.message));
     }
   }
+  if (ownRecipeId) {
+    try {
+      await client.deleteRecipe(ownRecipeId);
+    } catch (e) {
+      ok('delete test recipe', false, String(e.message));
+    }
+  }
   if (savedMealId) {
     try {
       await client.deleteSavedMeal(savedMealId);
@@ -243,7 +279,7 @@ try {
   }
   const [a, b] = [await client.getDay(testDay), await client.getDay(testDay2)];
   ok('both test days are empty again', !a.exists && !b.exists);
-  ok('the test own food is gone', (await client.listOwnFoods('zz nagram-mcp smoke', 5, 0)).total === 0);
+  ok('the test own food is gone', !(await client.listOwnFoods(ownName || 'zz nagram-mcp smoke', 25, 0)).items.some(f => f.name === ownName));
 }
 
 console.log(`\n${failures === 0 ? 'ALL PASSED' : failures + ' FAILED'}`);
