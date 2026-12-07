@@ -59,6 +59,9 @@ Nástroje, které **mění jídelníček**, jsou označené ✏️. Agent je má
 | `log_custom_food` ✏️ | `create_own_food` a `log_food` v jednom kroku — pro restaurační jídlo nebo hodnotu z etikety. |
 | `log_recipe` ✏️ | Zapíše porce receptu z katalogu (živiny se násobí porcemi). |
 | `list_my_meals` / `log_my_meal` ✏️ | Vaše uložená jídla („moje jídla“) se součty; zapíše jedno do dne jako nový blok jídla. |
+| `create_my_meal` ✏️ | Vytvoří uložené jídlo ze surovin a množství (nejblíž vlastnímu receptu); textový `description` může nést postup. Staví se na pomocném dni, který se zase smaže; do jídelníčku se nic nezapíše. |
+| `save_meal_from_diary` ✏️ | Uloží jídlo, které už v jídelníčku je, pod názvem. |
+| `delete_my_meal` ✏️ | Smaže uložené jídlo (přijme jen uložená jídla, nikdy jídlo dne). |
 
 ### Co jsem jedl (čtení)
 

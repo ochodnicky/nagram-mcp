@@ -34,6 +34,7 @@ import {
   monthsBetween,
   todayPrague,
   daysBetween,
+  shiftDate,
 } from './util.js';
 import {
   parseBody,
@@ -256,7 +257,7 @@ export class NagramClient {
   constructor(private readonly credentials: NagramCredentials) {
     // Two overlapping tool calls must not both decide "this day has no Lunch yet" and create two blocks,
     // or roll back a block the other one has just filled. So the multi-step writes are serialised.
-    for (const name of ['logFood', 'logRecipe', 'updateEntry', 'deleteEntry', 'deleteDay', 'copyMeal', 'copyDay', 'logSavedMeal'] as const) {
+    for (const name of ['logFood', 'logRecipe', 'updateEntry', 'deleteEntry', 'deleteDay', 'copyMeal', 'copyDay', 'logSavedMeal', 'createSavedMeal', 'saveMealFromDiary', 'deleteSavedMeal'] as const) {
       const original = this[name].bind(this) as (...args: unknown[]) => Promise<unknown>;
       (this as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => this.exclusive(() => original(...args));
     }
@@ -1027,6 +1028,106 @@ export class NagramClient {
     if (!copied) throw new NagramError('The site wrote the meal but sent no usable answer; check the day with get_day.');
     const warnings = await this.mirrorDrinks(input.date, copied.entries);
     return { meal_id: copied.meal_id, entries: copied.entries, warnings };
+  }
+
+  // ---------------------------------------------------------------- saved meals ("moje jídla")
+
+  /** The day used as scratch space to build a saved meal: the first empty day of the year 2099 counting down. */
+  private async scratchDay(): Promise<string> {
+    for (let n = 0; n < 5; n++) {
+      const date = shiftDate('2099-12-31', -n);
+      if (!(await this.getDay(date, { fresh: true })).exists) return date;
+    }
+    throw new NagramError('Could not find an empty scratch day to build the meal on; try again later.');
+  }
+
+  /** Saves a meal of the diary under a name (the site copies it; the diary meal stays). */
+  async saveMealFromDiary(input: { date: string; mealType: MealType; name: string; description?: string }): Promise<SavedMeal> {
+    assertCalendarDate(input.date);
+    const name = input.name.trim();
+    if (name === '') throw new NagramError('Give the saved meal a name.');
+    const day = await this.getDay(input.date, { fresh: true });
+    const meal = day.meals.find(m => m.meal_type === input.mealType && m.entries.length > 0);
+    if (!meal) throw new NagramError(`There is no ${input.mealType} with entries on ${input.date}.`);
+    const { json } = await this.ok(`/meal/${meal.meal_id}/save_user_meal`, {
+      method: 'POST',
+      body: { name, description: input.description ?? '', meal_type: input.mealType },
+    });
+    const saved = isRecord(json) ? parseSavedMeal(json) : null;
+    if (!saved) throw new NagramError('The site saved the meal but sent no usable answer; check with list_my_meals.');
+    return saved;
+  }
+
+  /**
+   * Creates a saved meal from scratch: the foods are validated first, then the site's own
+   * "save this meal" is run on a throw-away meal built on a scratch day far in the future,
+   * the remaining foods are added to the saved copy, and the scratch day is removed again.
+   * The `description` is free text (a place for the preparation steps).
+   */
+  async createSavedMeal(input: {
+    name: string;
+    description?: string;
+    mealType: MealType;
+    items: Array<{ foodId: string; amount?: number; unit?: FoodUnit; portions?: number }>;
+  }): Promise<SavedMeal> {
+    const name = input.name.trim();
+    if (name === '') throw new NagramError('Give the saved meal a name.');
+    if (input.items.length === 0) throw new NagramError('A saved meal needs at least one food.');
+    if (input.items.length > 30) throw new NagramError('At most 30 foods per saved meal.');
+    // Everything that can be refused is checked before anything is written.
+    const lines: Array<{ food: Food; amount: number }> = [];
+    for (const item of input.items) {
+      const food = await this.getFood(item.foodId);
+      lines.push({ food, amount: this.resolveAmount(food, item) });
+    }
+    const scratch = await this.scratchDay();
+    let savedId: string | null = null;
+    try {
+      const { mealId } = await this.ensureMeal(scratch, input.mealType);
+      const first = lines[0] as { food: Food; amount: number };
+      await this.ok('/meal_ingredient', { method: 'POST', body: { meal: mealId, ingredient: first.food.food_id, amount: first.amount } });
+      const { json } = await this.ok(`/meal/${mealId}/save_user_meal`, {
+        method: 'POST',
+        body: { name, description: input.description ?? '', meal_type: input.mealType },
+      });
+      savedId = isRecord(json) && typeof json['guid'] === 'string' ? json['guid'] : null;
+      if (!savedId) throw new NagramError('The site saved the meal but did not say its id; check with list_my_meals.');
+      for (const line of lines.slice(1)) {
+        await this.ok('/meal_ingredient', { method: 'POST', body: { meal: savedId, ingredient: line.food.food_id, amount: line.amount } });
+      }
+      const id = savedId;
+      const listed = await this.listSavedMeals(50, 0);
+      const found = listed.items.find(m => m.meal_id === id);
+      if (!found) throw new NagramError('The meal was created but could not be read back; check with list_my_meals.');
+      savedId = null; // done: nothing to roll back
+      return found;
+    } catch (error) {
+      if (savedId !== null) await this.deleteMealQuietly(savedId); // a half-built saved meal is worse than none
+      throw error;
+    } finally {
+      try {
+        const day = await this.getDay(scratch, { fresh: true });
+        if (day.exists) await this.ok(`/meal_day/${scratch}`, { method: 'DELETE' }, [404]);
+      } catch (error) {
+        if (isFatal(error)) throw error;
+        // An empty scratch day in 2099 is harmless; the next run reuses or skips it.
+      }
+    }
+  }
+
+  /** Deletes one of the user's saved meals. Refuses any id that is not in the saved-meals list, so a meal of a diary day is never touched. */
+  async deleteSavedMeal(mealId: string): Promise<{ name: string | null }> {
+    assertUuid(mealId, 'meal_id');
+    for (let offset = 0; offset < 500; offset += 50) {
+      const page = await this.listSavedMeals(50, offset);
+      const found = page.items.find(m => m.meal_id === mealId);
+      if (found) {
+        await this.ok(`/meal/${mealId}`, { method: 'DELETE' });
+        return { name: found.name };
+      }
+      if (offset + 50 >= page.total) break;
+    }
+    throw new NagramError(`${mealId} is not one of your saved meals. Get ids from list_my_meals.`);
   }
 
   // ---------------------------------------------------------------- water

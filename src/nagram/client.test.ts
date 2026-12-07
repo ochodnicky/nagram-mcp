@@ -533,3 +533,80 @@ test('a read that started before a write cannot put its stale answer into the ca
   globalThis.fetch = real;
   assert.equal((await c.getDay(PAST)).note, 'after', 'the stale read was not cached');
 });
+
+// ------------------------------------------------------------------ saved meals
+
+test('create_my_meal builds a saved meal from foods, leaves no scratch day behind and logs nothing', async () => {
+  const c = site.client();
+  const meal = await c.createSavedMeal({
+    name: 'Moje snídaně',
+    description: '1. Uvař. 2. Podávej.',
+    mealType: 'Breakfast',
+    items: [
+      { foodId: EGG, amount: 2, unit: 'piece' },
+      { foodId: SKYR, portions: 1 },
+    ],
+  });
+  assert.equal(meal.name, 'Moje snídaně');
+  assert.equal(meal.entries.length, 2);
+  assert.equal(meal.entries[0]?.amount, 2);
+  assert.equal(meal.entries[1]?.amount, 140);
+  assert.equal(meal.totals.kcal, 151 + 84);
+  assert.equal(site.saved.length, 1);
+  assert.equal(site.savedNames.get(meal.meal_id)?.description, '1. Uvař. 2. Podávej.');
+  assert.deepEqual([...site.days.keys()], [], 'the scratch day is removed again');
+  assert.ok(site.calls.some(x => x.includes('/save_user_meal')));
+  assert.equal((await c.listSavedMeals(10, 0)).items[0]?.name, 'Moje snídaně');
+});
+
+test('create_my_meal checks every food before writing anything', async () => {
+  const c = site.client();
+  await assert.rejects(() => c.createSavedMeal({ name: 'X', mealType: 'Lunch', items: [{ foodId: EGG, amount: 1, unit: 'piece' }, { foodId: SKYR, amount: 100, unit: 'ml' }] }), /measured in g, not ml/);
+  await assert.rejects(() => c.createSavedMeal({ name: 'X', mealType: 'Lunch', items: [] }), /at least one food/);
+  await assert.rejects(() => c.createSavedMeal({ name: ' ', mealType: 'Lunch', items: [{ foodId: EGG, amount: 1, unit: 'piece' }] }), /name/);
+  assert.ok(!site.calls.some(x => x.startsWith('POST /meal')), 'nothing was written');
+});
+
+test('a scratch day that already has entries is skipped, and an existing day is never touched', async () => {
+  const c = site.client();
+  await c.logFood({ foodId: EGG, amount: 1, unit: 'piece', date: '2099-12-31', mealType: 'Lunch' });
+  await c.createSavedMeal({ name: 'M', mealType: 'Dinner', items: [{ foodId: SKYR, amount: 50, unit: 'g' }] });
+  const day = await c.getDay('2099-12-31', { fresh: true });
+  assert.equal(entries(day), 1, 'the real day keeps its entry');
+  assert.equal(site.saved.length, 1);
+  assert.ok(site.days.has('2099-12-31') && !site.days.has('2099-12-30'));
+});
+
+test('a failure while adding the later foods rolls the half-built saved meal back and cleans the scratch day', async () => {
+  const c = site.client();
+  const real = globalThis.fetch;
+  let posts = 0;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    if (url.pathname.endsWith('/meal_ingredient') && init?.method === 'POST' && ++posts === 2) return new Response('{"detail":"boom"}', { status: 500 });
+    return real(input, init);
+  }) as typeof fetch;
+  await assert.rejects(() => c.createSavedMeal({ name: 'M', mealType: 'Lunch', items: [{ foodId: EGG, amount: 1, unit: 'piece' }, { foodId: SKYR, amount: 50, unit: 'g' }] }), /boom/);
+  assert.deepEqual(site.saved, [], 'no half-built saved meal is left');
+  assert.deepEqual([...site.days.keys()], []);
+});
+
+test('save_meal_from_diary copies a diary meal and leaves the diary alone', async () => {
+  const c = site.client();
+  await c.logFood({ foodId: EGG, amount: 2, unit: 'piece', date: PAST, mealType: 'Lunch' });
+  const saved = await c.saveMealFromDiary({ date: PAST, mealType: 'Lunch', name: 'Vejce', description: 'rychlé' });
+  assert.equal(saved.name, 'Vejce');
+  assert.equal(saved.entries.length, 1);
+  assert.equal(entries(await c.getDay(PAST)), 1);
+  await assert.rejects(() => c.saveMealFromDiary({ date: PAST, mealType: 'Dinner', name: 'X' }), /no Dinner with entries/);
+});
+
+test('delete_my_meal deletes only saved meals, never a meal of a diary day', async () => {
+  const c = site.client();
+  const log = await c.logFood({ foodId: EGG, amount: 1, unit: 'piece', date: PAST, mealType: 'Lunch' });
+  const saved = await c.saveMealFromDiary({ date: PAST, mealType: 'Lunch', name: 'Vejce' });
+  await assert.rejects(() => c.deleteSavedMeal(log.meal_id), /not one of your saved meals/);
+  assert.equal(entries(await c.getDay(PAST)), 1, 'the diary meal is untouched');
+  assert.deepEqual(await c.deleteSavedMeal(saved.meal_id), { name: 'Vejce' });
+  assert.equal(site.saved.length, 0);
+});

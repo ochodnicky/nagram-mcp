@@ -454,6 +454,86 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
     }),
   );
 
+  const savedMealOut = (m: { meal_id: string; name: string | null; meal_type: string; totals: Nutrients; entries: DiaryEntry[] }) => ({
+    meal_id: m.meal_id,
+    name: m.name,
+    usual_meal_type: m.meal_type,
+    totals: m.totals,
+    entries: m.entries.map(e => `${e.name} ${e.amount ?? '?'} ${e.unit}`),
+  });
+
+  register(
+    'create_my_meal',
+    {
+      title: 'Create a saved meal (own recipe)',
+      description:
+        'Create a saved meal ("moje jídla") from a list of foods — the closest thing to the user\'s own recipe: it keeps the foods with their amounts, the totals, and a free-text description (put the preparation steps there). ' +
+        'Later it is logged in one go with log_my_meal. Every food needs a food_id (search_food / list_my_foods; create_own_food for what the database lacks) and a quantity, exactly like log_food: amount with unit as the food is measured, or portions. ' +
+        'Everything is checked before anything is written. Nothing is logged in the diary. Creating the same name twice makes two saved meals; remove one with delete_my_meal.',
+      inputSchema: z.object({
+        name: z.string().min(1).max(120).describe('Name of the meal / recipe.'),
+        meal_type: mealType().describe('The slot it is usually eaten in (it is only a label of the saved meal).'),
+        items: z
+          .array(
+            z.object({
+              food_id: z.string().min(1),
+              amount: z.number().positive().optional().describe('Quantity in the food\'s own unit. Give it together with unit.'),
+              unit: z.enum(['g', 'ml', 'piece']).optional().describe('Must match the food\'s unit.'),
+              portions: z.number().positive().optional().describe('Number of default portions, instead of amount.'),
+            }),
+          )
+          .min(1)
+          .max(30),
+        description: z.string().max(4000).optional().describe('Free text: a note, or the preparation steps.'),
+      }),
+      annotations: ADD,
+    },
+    guard('create_my_meal', async ({ name, meal_type, items, description }) => {
+      const saved = await nagram.createSavedMeal({
+        name,
+        description,
+        mealType: meal_type,
+        items: items.map(i => ({ foodId: i.food_id, amount: i.amount, unit: i.unit, portions: i.portions })),
+      });
+      return json({ created: savedMealOut(saved) });
+    }),
+  );
+
+  register(
+    'save_meal_from_diary',
+    {
+      title: 'Save a diary meal as a saved meal',
+      description:
+        'Save one meal that is already in the diary (for example today\'s lunch) under a name in "moje jídla", so it can be logged again with log_my_meal. The diary meal stays as it is. ' +
+        'Not idempotent: a second call saves a second copy.',
+      inputSchema: z.object({
+        meal_type: mealType().describe('Which meal of the day to save.'),
+        name: z.string().min(1).max(120),
+        description: z.string().max(4000).optional().describe('Free text: a note, or the preparation steps.'),
+        date: isoDate().optional().describe(dateDescription),
+      }),
+      annotations: ADD,
+    },
+    guard('save_meal_from_diary', async ({ meal_type, name, description, date }) => {
+      const saved = await nagram.saveMealFromDiary({ date: day(date), mealType: meal_type, name, description });
+      return json({ created: savedMealOut(saved) });
+    }),
+  );
+
+  register(
+    'delete_my_meal',
+    {
+      title: 'Delete a saved meal',
+      description: 'Delete one saved meal (meal_id from list_my_meals). Only saved meals are accepted, never a meal of a diary day, and lines already logged from it stay in the diary. Confirm with the user first.',
+      inputSchema: z.object({ meal_id: z.string().min(1) }),
+      annotations: OVERWRITE,
+    },
+    guard('delete_my_meal', async ({ meal_id }) => {
+      const r = await nagram.deleteSavedMeal(meal_id);
+      return json({ deleted: { meal_id, name: r.name } });
+    }),
+  );
+
   // =============================================================== reading the diary
 
   register(

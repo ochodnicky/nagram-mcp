@@ -59,6 +59,9 @@ Tools that **change the diary** are marked ✏️. The agent should call them on
 | `log_custom_food` ✏️ | `create_own_food` and `log_food` in one step, for a restaurant dish or a value off a label. |
 | `log_recipe` ✏️ | Log portions of a catalogue recipe (nutrition scales with the portions). |
 | `list_my_meals` / `log_my_meal` ✏️ | Your saved meals ("moje jídla") with totals; write one into a day as a new meal block. |
+| `create_my_meal` ✏️ | Create a saved meal from foods and amounts (the closest thing to your own recipe); the free-text `description` can hold the preparation steps. Built on a throw-away scratch day that is removed again; nothing is logged in the diary. |
+| `save_meal_from_diary` ✏️ | Save a meal that is already in the diary under a name. |
+| `delete_my_meal` ✏️ | Delete a saved meal (only saved meals are accepted, never a meal of a day). |
 
 ### What I ate (reading)
 

@@ -41,7 +41,7 @@ const ok = async (name: string, args: Record<string, unknown> = {}) => {
 
 const EXPECTED = [
   'search_food', 'get_food', 'find_food_by_barcode', 'list_my_foods', 'set_favorite_food', 'create_own_food',
-  'log_food', 'log_custom_food', 'log_recipe', 'list_my_meals', 'log_my_meal',
+  'log_food', 'log_custom_food', 'log_recipe', 'list_my_meals', 'log_my_meal', 'create_my_meal', 'save_meal_from_diary', 'delete_my_meal',
   'get_day', 'get_diary_range', 'get_nutrient_ranking', 'get_stats_range', 'get_body_history', 'export_diary_csv',
   'update_diary_entry', 'delete_diary_entry', 'copy_meal', 'copy_day', 'delete_day', 'set_day_note',
   'log_water', 'delete_water_log', 'set_water_goal', 'log_body_measurements', 'get_goals', 'update_goals',
@@ -58,8 +58,8 @@ test('every tool is registered, with an input schema and a description', () => {
 
 test('annotations: reads are read-only, deleting and replacing tools are destructive, adding ones are not', () => {
   const READS = ['search_food', 'get_food', 'find_food_by_barcode', 'list_my_foods', 'list_my_meals', 'get_day', 'get_diary_range', 'get_nutrient_ranking', 'get_stats_range', 'get_body_history', 'export_diary_csv', 'get_goals', 'search_recipes', 'get_recipe', 'list_favorite_recipes'];
-  const DESTRUCTIVE = ['update_diary_entry', 'delete_diary_entry', 'copy_meal', 'copy_day', 'delete_day', 'set_day_note', 'delete_water_log', 'set_water_goal', 'log_body_measurements', 'update_goals'];
-  const ADDING = ['log_food', 'log_custom_food', 'log_recipe', 'log_my_meal', 'log_water', 'create_own_food', 'set_favorite_food', 'set_favorite_recipe'];
+  const DESTRUCTIVE = ['update_diary_entry', 'delete_diary_entry', 'copy_meal', 'copy_day', 'delete_day', 'set_day_note', 'delete_water_log', 'set_water_goal', 'log_body_measurements', 'update_goals', 'delete_my_meal'];
+  const ADDING = ['log_food', 'log_custom_food', 'log_recipe', 'log_my_meal', 'create_my_meal', 'save_meal_from_diary', 'log_water', 'create_own_food', 'set_favorite_food', 'set_favorite_recipe'];
   for (const name of READS) {
     assert.equal(tools.get(name)?.config.annotations?.['readOnlyHint'], true, name);
     assert.equal(tools.get(name)?.config.annotations?.['destructiveHint'], false, name);
@@ -211,4 +211,27 @@ test('get_stats_range and get_body_history', async () => {
 test('loggableArgs never lets the SDK request context (access token) near a log line', () => {
   assert.deepEqual(loggableArgs({ mcpReq: { signal: {} }, http: { headers: { authorization: 'Bearer secret' } } }), {});
   assert.deepEqual(loggableArgs({ date: '2026-11-10' }), { date: '2026-11-10' });
+});
+
+test('create_my_meal, list_my_meals, log_my_meal and delete_my_meal work together', async () => {
+  const created = await ok('create_my_meal', { name: 'Moje vajíčka', meal_type: 'Breakfast', items: [{ food_id: EGG, amount: 3, unit: 'piece' }], description: 'Uvař.' });
+  const id = created['created'].meal_id;
+  assert.equal(created['created'].totals.kcal, 226.5);
+  assert.deepEqual(created['created'].entries, ['Testovací vejce 3 piece']);
+  const list = await ok('list_my_meals');
+  assert.equal(list['results'][0].name, 'Moje vajíčka');
+  const logged = await ok('log_my_meal', { meal_id: id, meal_type: 'Lunch', date: FUTURE });
+  assert.equal(logged['logged'].length, 1);
+  assert.equal((await ok('get_day', { date: FUTURE }))['entry_count'], 1);
+  await ok('delete_my_meal', { meal_id: id });
+  assert.equal((await ok('list_my_meals'))['total'], 0);
+  assert.equal((await ok('get_day', { date: FUTURE }))['entry_count'], 1, 'lines already logged stay');
+  const bad = await call('delete_my_meal', { meal_id: id });
+  assert.equal(bad.isError, true);
+});
+
+test('create_my_meal refuses an empty or oversized list at the schema', () => {
+  const schema = tools.get('create_my_meal')!.config.inputSchema!;
+  assert.equal(schema.safeParse({ name: 'X', meal_type: 'Lunch', items: [] }).success, false);
+  assert.equal(schema.safeParse({ name: 'X', meal_type: 'Lunch', items: [{ food_id: 'a', amount: 1, unit: 'g' }] }).success, true);
 });
