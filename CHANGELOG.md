@@ -9,10 +9,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A recipe line written in grams keeps its gram label in step when its portions are changed (the site would otherwise keep showing the old grams). Logging a recipe that is already in the same meal now says so instead of passing on the site's bare "Recipe already added".
 - `search_recipes` listed every catalogue recipe twice (once more as the variant made for another diet). It now asks for the "Without restrictions" list, as the site's own page does.
 
 ### Added
 
+- Recipes in grams. `log_recipe` takes `grams` (of the finished dish) instead of `portions`, and `update_diary_entry` takes `grams` for a recipe line. The site only records portions, so grams are converted with the weight of one portion of the cooked dish (4 decimals) and the whole grams are kept as the line's label, which is what the site's diary shows. `get_day` / `get_diary_range` give each recipe line as `logged_in` ("grams" or "portions"), `portions`, `grams` and `grams_per_portion`; `amount` and `unit` are unchanged. The line stays tied to the recipe and its nutrition.
+- `get_recipe` and `list_my_recipes` (and the other recipe lists, when the recipe has one set) carry `weight`: grams per portion, total grams and nutrition per 100 g. The weight is the one set on the recipe, else estimated from the ingredients the way the site does it (cooking factors for "Warm" recipes; pieces and teaspoons count at face value there, and the answer says so). A recipe with neither is refused for grams. `create_my_recipe` / `update_my_recipe` take `finished_weight_g` (the weight of the whole cooked dish) so grams are exact.
 - `search_recipes` takes the site's filters (diet, vegan/vegetarian, meal, calories and time ranges, difficulty, warm/cold, order, foods to include / leave out / "at home"), works with a filter alone, and pages with `offset`. 45 tools in total.
 - Saved recipe filters ("Filtry"): `list_recipe_filters`, `save_recipe_filter`, `delete_recipe_filter`; `search_recipes` can apply one with `saved_filter`. Ranges stay inside the site's sliders (10-120 min, 50-850 kcal), and foods are not kept in a saved filter (the site's own form can).
 - `list_modified_recipes`: the modified recipes ("Modifikované recepty"), read-only.

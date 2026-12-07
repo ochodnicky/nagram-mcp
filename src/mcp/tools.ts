@@ -43,6 +43,7 @@ import {
   type RecipeFilter,
 } from '../nagram/recipe-filter.js';
 import { progressAgainstGoals, sumNutrients } from '../nagram/nutrition.js';
+import { entryQuantity, recipeWeight, type RecipeWeight } from '../nagram/recipe-weight.js';
 import { RANKABLE_NUTRIENTS, rankNutrient } from '../nagram/ranking.js';
 import { summarizeStats } from '../nagram/stats.js';
 
@@ -160,7 +161,23 @@ function foodOut(f: Food) {
   };
 }
 
-function recipeOut(r: RecipeSummary) {
+/** The weight of the finished dish and its nutrition per 100 g, for logging in grams. */
+function weightOut(w: RecipeWeight | null) {
+  if (!w) return null;
+  return {
+    source: w.source === 'recipe' ? 'set on the recipe' : 'estimated from the ingredients',
+    grams_per_portion: w.grams_per_portion,
+    total_grams: w.total_grams ?? undefined,
+    nutrition_per_100g: w.per_100g,
+    notes: w.notes.length ? w.notes : undefined,
+  };
+}
+
+const NO_WEIGHT = 'No weight of the finished dish is known, so it cannot be logged in grams (log portions, or set finished_weight_g on an own recipe).';
+
+/** A recipe with its weight: pass the weight to say what is known (null = looked for and not known), omit it to show only a weight the recipe itself carries. */
+function recipeOut(r: RecipeSummary, weight?: RecipeWeight | null) {
+  const w = weight === undefined ? recipeWeight(r, null) : weight;
   return {
     recipe_id: r.recipe_id,
     slug: r.slug,
@@ -171,19 +188,36 @@ function recipeOut(r: RecipeSummary) {
     nutrition_per_portion: r.per_portion,
     ideal_portions: r.ideal_portions,
     status: r.status && r.status !== 'Approved' ? r.status : undefined,
+    ...(weight !== undefined || w ? { weight: weightOut(w), weight_note: w ? undefined : NO_WEIGHT } : {}),
   };
 }
 
 function entryOut(e: DiaryEntry) {
+  const q = entryQuantity(e);
   return {
     entry_id: e.entry_id,
     kind: e.kind,
     name: e.name,
+    // For a recipe line amount/unit are the portions; the fields below say how it was written down and what that is in grams.
     amount: e.amount,
     unit: e.unit,
+    ...(q
+      ? {
+          logged_in: q.logged_in,
+          portions: q.portions,
+          grams: q.grams ?? undefined,
+          grams_per_portion: q.grams_per_portion ?? undefined,
+          modified_recipe: e.recipe?.is_modification || undefined,
+        }
+      : {}),
     nutrients: e.nutrients,
     approximate: e.approximate || undefined,
   };
+}
+
+/** "name 220 g" for a line written in grams, else "name 1.5 portion". */
+function entryLabel(e: ReturnType<typeof entryOut>): string {
+  return e.logged_in === 'grams' && e.grams !== undefined ? `${e.name} ${e.grams} g` : `${e.name} ${e.amount ?? '?'} ${e.unit}`;
 }
 
 function dayOut(d: DiaryDay, detail: 'full' | 'brief' = 'full') {
@@ -223,7 +257,7 @@ function dayOut(d: DiaryDay, detail: 'full' | 'brief' = 'full') {
       incomplete_nutrients: base.incomplete_nutrients,
       goals: d.goals ? { kcal: d.goals.kcal, protein: d.goals.protein, carbohydrates: d.goals.carbohydrates, fat: d.goals.fat } : null,
       water_drunk_ml: totalMl,
-      meals: meals.map(m => ({ meal_type: m.meal_type, kcal: m.totals.kcal, entries: m.entries.map(e => `${e.name} ${e.amount ?? '?'} ${e.unit}`) })),
+      meals: meals.map(m => ({ meal_type: m.meal_type, kcal: m.totals.kcal, entries: m.entries.map(entryLabel) })),
     };
   }
   return { ...base, meals };
@@ -419,19 +453,23 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
     {
       title: 'Log a recipe',
       description:
-        'Log portions of a recipe from the NaGram catalogue. Get the recipe from search_recipes (its recipe_id or slug). ' +
-        'Nutrition per portion is in the search result; logging N portions multiplies it by N.',
+        'Log a recipe (from the NaGram catalogue, or one of the user\'s own: list_my_recipes) as portions OR as grams of the finished dish, not both. Get the recipe from search_recipes (its recipe_id or slug). ' +
+        'Nutrition per portion is in the search result; logging N portions multiplies it by N. ' +
+        'With grams (what the scale says of the cooked dish, e.g. 220 for 220 g of homemade pizza) the amount is converted to portions with the weight of one portion of the finished dish: ' +
+        'the weight set on the recipe, else one estimated from its ingredients (get_recipe shows which, and the nutrition per 100 g). The site records portions (4 decimals) and keeps the grams as the line\'s label, so get_day shows both. ' +
+        'A recipe with no known weight is refused for grams: log portions or set finished_weight_g on an own recipe.',
       inputSchema: z.object({
-        recipe: z.string().min(1).describe('recipe_id or slug from search_recipes.'),
-        portions: z.number().positive().describe('Number of portions eaten (0.5 = half).'),
+        recipe: z.string().min(1).describe('recipe_id or slug from search_recipes or list_my_recipes.'),
+        portions: z.number().positive().optional().describe('Number of portions eaten (0.5 = half). Give this or grams.'),
+        grams: z.number().positive().max(50000).optional().describe('Grams of the finished (cooked) dish eaten. Give this or portions.'),
         meal_type: mealType(),
         date: isoDate().optional().describe(dateDescription),
       }),
       annotations: ADD,
     },
-    guard('log_recipe', async ({ recipe, portions, meal_type, date }) => {
-      const r = await nagram.logRecipe({ recipe, portions, mealType: meal_type, date: day(date) });
-      return json({ logged: entryOut(r.entry), date: r.date, meal_type: r.meal_type, meal_id: r.meal_id, created_meal: r.created_meal || undefined });
+    guard('log_recipe', async ({ recipe, portions, grams, meal_type, date }) => {
+      const r = await nagram.logRecipe({ recipe, portions, grams, mealType: meal_type, date: day(date) });
+      return json({ logged: entryOut(r.entry), date: r.date, meal_type: r.meal_type, meal_id: r.meal_id, created_meal: r.created_meal || undefined, warnings: r.warnings.length ? r.warnings : undefined });
     }),
   );
 
@@ -579,19 +617,34 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
     restingMinutes: o.resting_minutes,
     noSideDish: o.no_side_dish,
   });
-  const myRecipeOut = (r: Awaited<ReturnType<NagramClient['getRecipe']>>) => ({ ...recipeOut(r), diet_types: r.diet_types, ingredients: r.ingredients.map(i => ({ name: i.name, amount_per_portion: i.amount, unit: i.unit, nutrients: i.nutrients })), steps: r.steps });
+  const finishedWeight = z
+    .number()
+    .positive()
+    .max(50000)
+    .optional()
+    .describe('Weight in grams of the WHOLE dish after cooking (put it on the scale). It lets log_recipe take grams exactly; without it the weight is only estimated from the ingredients. When quantities change and it is left out, the whole dish keeps its weight.');
+  const myRecipeOut = async (r: Awaited<ReturnType<NagramClient['getRecipe']>>) => ({ ...recipeOut(r, await nagram.weightOf(r)), diet_types: r.diet_types, ingredients: r.ingredients.map(i => ({ name: i.name, amount_per_portion: i.amount, unit: i.unit, nutrients: i.nutrients })), steps: r.steps });
 
   register(
     'list_my_recipes',
     {
       title: 'List my own recipes',
-      description: 'The recipes the user created themselves ("Mnou vytvořené"), newest first, with nutrition per portion. Log one with log_recipe, read it with get_recipe. The public catalogue is search_recipes.',
-      inputSchema: z.object({ limit: z.number().int().min(1).max(50).optional().describe('Defaults to 20.'), offset: z.number().int().min(0).optional() }),
+      description:
+        'The recipes the user created themselves ("Mnou vytvořené"), newest first, with nutrition per portion and the weight of the finished dish (grams per portion, total grams, nutrition per 100 g; ' +
+        'the weight set on the recipe, else estimated from its ingredients). Log one with log_recipe (portions or grams), read it with get_recipe. The public catalogue is search_recipes. ' +
+        'Estimating needs one extra request per recipe without a set weight; include_weight: false skips that for a quick list.',
+      inputSchema: z.object({
+        limit: z.number().int().min(1).max(50).optional().describe('Defaults to 20.'),
+        offset: z.number().int().min(0).optional(),
+        include_weight: z.boolean().optional().describe('Work out the weight of recipes that have none set (slower). Default true.'),
+      }),
       annotations: READ,
     },
-    guard('list_my_recipes', async ({ limit, offset }) => {
+    guard('list_my_recipes', async ({ limit, offset, include_weight }) => {
       const page = await nagram.listMyRecipes(limit ?? 20, offset ?? 0);
-      return json({ results: page.items.map(recipeOut), total: page.total });
+      const withWeight = include_weight !== false;
+      const results = await Promise.all(page.items.map(async r => (withWeight ? recipeOut(r, await nagram.weightOf(r)) : recipeOut(r))));
+      return json({ results, total: page.total });
     }),
   );
 
@@ -609,20 +662,22 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
         time_minutes: z.number().int().min(1).max(1440).describe('Preparation time in minutes.'),
         ingredients: z.array(recipeIngredientSchema).min(1).max(40),
         steps: z.array(z.string().min(1).max(2000)).min(1).max(40).describe('The cooking steps in order, one string each (no numbering needed).'),
+        finished_weight_g: finishedWeight,
         ...recipeOptions,
       }),
       annotations: ADD,
     },
-    guard('create_my_recipe', async ({ name, portions, time_minutes, ingredients, steps, ...opts }) => {
+    guard('create_my_recipe', async ({ name, portions, time_minutes, ingredients, steps, finished_weight_g, ...opts }) => {
       const r = await nagram.createRecipe({
         name,
         portions,
         timeMinutes: time_minutes,
         ingredients: ingredients.map(i => ({ foodId: i.food_id, amount: i.amount, unit: i.unit })),
         steps,
+        finishedWeightGrams: finished_weight_g,
         ...recipeOpts(opts),
       });
-      return json({ created: myRecipeOut(r) });
+      return json({ created: await myRecipeOut(r) });
     }),
   );
 
@@ -632,7 +687,8 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
       title: 'Change my own recipe',
       description:
         'Change a recipe the user created (recipe_id or slug from list_my_recipes; catalogue recipes cannot be changed). Name, time_minutes, steps and the options change on their own; ' +
-        'ingredients and portions go together (the quantities are for the whole recipe), or neither. Only what is given changes. Lines already logged from the recipe keep their values.',
+        'ingredients and portions go together (the quantities are for the whole recipe), or neither. Only what is given changes (finished_weight_g: null removes the weight). Lines already logged from the recipe keep their values. ' +
+        'If the recipe is already in the diary, the site saves the change as a NEW recipe (new recipe_id and slug, shown in the answer; use those from then on) and the old version stays behind the diary lines.',
       inputSchema: z.object({
         recipe: z.string().min(1).describe('recipe_id or slug of your own recipe.'),
         name: z.string().min(1).max(120).optional(),
@@ -640,20 +696,22 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
         portions: z.number().int().min(1).max(100).optional().describe('Only together with ingredients.'),
         ingredients: z.array(recipeIngredientSchema).min(1).max(40).optional().describe('The full new ingredient list with quantities for the whole recipe. Only together with portions.'),
         steps: z.array(z.string().min(1).max(2000)).min(1).max(40).optional().describe('The full new list of steps.'),
+        finished_weight_g: finishedWeight.nullable(),
         ...recipeOptions,
       }),
       annotations: OVERWRITE,
     },
-    guard('update_my_recipe', async ({ recipe, name, time_minutes, portions, ingredients, steps, ...opts }) => {
+    guard('update_my_recipe', async ({ recipe, name, time_minutes, portions, ingredients, steps, finished_weight_g, ...opts }) => {
       const r = await nagram.updateRecipe(recipe, {
         name,
         timeMinutes: time_minutes,
         portions,
         ingredients: ingredients?.map(i => ({ foodId: i.food_id, amount: i.amount, unit: i.unit })),
         steps,
+        finishedWeightGrams: finished_weight_g,
         ...recipeOpts(opts),
       });
-      return json({ updated: myRecipeOut(r) });
+      return json({ updated: await myRecipeOut(r) });
     }),
   );
 
@@ -802,19 +860,20 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
       title: 'Change or move a diary entry',
       description:
         'Change the quantity of one logged line (amount with its unit, or portions) and/or move it to another meal of the same day (meal_type). The entry_id comes from get_day. ' +
-        'A drink\'s water log follows the new quantity. For a recipe line the quantity is the number of portions.',
+        'A drink\'s water log follows the new quantity. For a recipe line the quantity is the number of portions (portions, or amount), or grams of the finished dish (grams); a line written in grams stays in grams.',
       inputSchema: z.object({
         entry_id: z.string().min(1),
         date: isoDate().optional().describe('The day the entry is on. ' + dateDescription),
         amount: z.number().positive().optional().describe('New quantity in the food\'s unit (give unit too), or portions for a recipe line.'),
         unit: z.enum(['g', 'ml', 'piece']).optional(),
         portions: z.number().positive().optional().describe('New number of default portions.'),
+        grams: z.number().positive().max(50000).optional().describe('Recipe lines: the new quantity as grams of the finished dish (converted to portions like log_recipe does). For a food line use amount with unit "g".'),
         meal_type: mealType().optional().describe('Move the line to this meal of the same day.'),
       }),
       annotations: OVERWRITE,
     },
-    guard('update_diary_entry', async ({ entry_id, date, amount, unit, portions, meal_type }) => {
-      const r = await nagram.updateEntry({ date: day(date), entryId: entry_id, amount, unit, portions, mealType: meal_type });
+    guard('update_diary_entry', async ({ entry_id, date, amount, unit, portions, grams, meal_type }) => {
+      const r = await nagram.updateEntry({ date: day(date), entryId: entry_id, amount, unit, portions, grams, mealType: meal_type });
       return json({ updated: entryOut(r.entry), moved_to: r.moved_to ?? undefined, warnings: r.warnings.length ? r.warnings : undefined });
     }),
   );
@@ -1072,7 +1131,7 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
       const given = Object.fromEntries(Object.entries(own).filter(([, v]) => v !== undefined)) as RecipeFilter;
       const filter = saved_filter ? mergeFilters((await nagram.getRecipeFilter(saved_filter)).criteria, given) : given;
       const page = await nagram.searchRecipes(query, limit ?? 10, { offset, filter });
-      return json({ results: page.items.map(recipeOut), total_matches: page.total });
+      return json({ results: page.items.map(r => recipeOut(r)), total_matches: page.total });
     }),
   );
 
@@ -1138,13 +1197,15 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
     'get_recipe',
     {
       title: 'Get a recipe',
-      description: 'One recipe in full: ingredients with amounts and nutrition, the steps, time and nutrition per portion.',
+      description:
+        'One recipe in full: ingredients with amounts and nutrition, the steps, time and nutrition per portion, plus its weight: grams of one portion and of the whole finished dish and the nutrition per 100 g ' +
+        '(the weight set on the recipe, else estimated from the ingredients; null when neither exists). Log it by weight with log_recipe grams.',
       inputSchema: z.object({ recipe: z.string().min(1).describe('recipe_id or slug from search_recipes.') }),
       annotations: READ,
     },
     guard('get_recipe', async ({ recipe }) => {
       const r = await nagram.getRecipe(recipe);
-      return json({ ...recipeOut(r), diet_types: r.diet_types, ingredients: r.ingredients, steps: r.steps });
+      return json({ ...recipeOut(r, await nagram.weightOf(r)), diet_types: r.diet_types, ingredients: r.ingredients, steps: r.steps });
     }),
   );
 
@@ -1158,7 +1219,7 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
     },
     guard('list_favorite_recipes', async ({ limit, offset }) => {
       const page = await nagram.listFavoriteRecipes(limit ?? 20, offset ?? 0);
-      return json({ results: page.items.map(recipeOut), total: page.total });
+      return json({ results: page.items.map(r => recipeOut(r)), total: page.total });
     }),
   );
 

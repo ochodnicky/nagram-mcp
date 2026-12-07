@@ -57,7 +57,7 @@ Nástroje, které **mění jídelníček**, jsou označené ✏️. Agent je má
 | `create_own_food` ✏️ | Přidá potravinu, kterou databáze nemá, s živinami na 100 g / 100 ml / 1 kus. Uloží se na webu jen pro váš účet (stav „Pending“); shodná se znovu použije, nezduplikuje. |
 | `log_food` ✏️ | Zapíše záznam: `amount` s `unit` přesně tak, jak se jídlo měří (`3` + `piece` u vajec), nebo `portions` výchozí porce. Jednotka, která jídlu neodpovídá, se **odmítne** místo špatného zápisu. Vytvoří slot jídla, pokud ho den nemá; nápoj dostane i záznam o pití, stejně jako v aplikaci. |
 | `log_custom_food` ✏️ | `create_own_food` a `log_food` v jednom kroku — pro restaurační jídlo nebo hodnotu z etikety. |
-| `log_recipe` ✏️ | Zapíše porce receptu z katalogu (živiny se násobí porcemi). |
+| `log_recipe` ✏️ | Zapíše recept z katalogu nebo vlastní, buď v porcích, nebo v **gramech** hotového jídla (`grams`, ne obojí). Web zná jen porce, proto se gramy přepočtou váhou jedné porce hotového jídla a celé gramy zůstanou u řádku jako popisek. |
 | `list_my_meals` / `log_my_meal` ✏️ | Vaše uložená jídla („moje jídla“) se součty; zapíše jedno do dne jako nový blok jídla. |
 | `create_my_meal` ✏️ | Vytvoří uložené jídlo ze surovin a množství (nejblíž vlastnímu receptu); textový `description` může nést postup. Staví se na pomocném dni, který se zase smaže; do jídelníčku se nic nezapíše. |
 | `save_meal_from_diary` ✏️ | Uloží jídlo, které už v jídelníčku je, pod názvem. |
@@ -78,7 +78,7 @@ Nástroje, které **mění jídelníček**, jsou označené ✏️. Agent je má
 
 | Nástroj | K čemu |
 |---|---|
-| `update_diary_entry` ✏️ | Změní množství jednoho řádku (a drží krok se záznamem o pití) a/nebo ho přesune k jinému jídlu téhož dne. |
+| `update_diary_entry` ✏️ | Změní množství jednoho řádku (a drží krok se záznamem o pití; u receptu v porcích nebo `grams`) a/nebo ho přesune k jinému jídlu téhož dne. |
 | `delete_diary_entry` ✏️ | Smaže jeden řádek s jeho záznamem o pití; jídlo zmizí, pokud to byl poslední řádek. Den znovu načte a ověří. |
 | `copy_meal` ✏️ | Zkopíruje jídlo na jiný den či slot, jako další blok — nebo s `replace` přes jídlo téhož slotu v cílovém dni. Není idempotentní. |
 | `copy_day` ✏️ | Zkopíruje celý den. Web **přepíše jídla** cílového dne (poznámka a samostatné záznamy vody zůstanou), proto se cíl se záznamy odmítne, pokud není `replace: true`. |
@@ -93,14 +93,14 @@ Nástroje, které **mění jídelníček**, jsou označené ✏️. Agent je má
 |---|---|
 | `get_goals` | Cíle dne, výchozí cíle pro nové dny, typ cíle, úroveň aktivity, tarif. Osobní údaje (e-mail, adresa, datum narození) se nikdy nevrací. |
 | `update_goals` ✏️ | Změní cíle tak, jak to dělá formulář aplikace: pro jeden den nebo od něj dál, a — je-li to dnešek — i výchozí cíle účtu. kcal a kJ drží v souladu; mění se jen zadané hodnoty; výsledek ukáže před a po. |
-| `search_recipes` / `get_recipe` | Hledání ve veřejném katalogu receptů (živiny **na porci**, čas, obtížnost) podle názvu a/nebo filtrů webu (jídlo, dieta, vegan/vegetarián, kalorie, čas, obtížnost, za tepla/za studena, řazení podle bílkovin/kalorií/…, suroviny, které mají nebo nemají být); jeden recept se surovinami a postupem. |
+| `search_recipes` / `get_recipe` | Hledání ve veřejném katalogu receptů (živiny **na porci**, čas, obtížnost) podle názvu a/nebo filtrů webu (jídlo, dieta, vegan/vegetarián, kalorie, čas, obtížnost, za tepla/za studena, řazení podle bílkovin/kalorií/…, suroviny, které mají nebo nemají být); jeden recept se surovinami a postupem a **váhou hotového jídla** (gramy porce a celku, živiny na 100 g). |
 | `list_recipe_filters` / `save_recipe_filter` ✏️ / `delete_recipe_filter` ✏️ | Filtry receptů uložené na webu („Filtry“): výpis, uložení nového nebo nahrazení stávajícího, smazání. `search_recipes` umí použít uložený filtr podle názvu. |
 | `list_modified_recipes` | Katalogové recepty, ke kterým jste si uložili vlastní úpravu („Modifikované recepty“), i s originálem. Jen čtení. |
 | `reorder_my_meals` ✏️ | Změní pořadí uložených jídel („moje jídla“). |
 | `list_favorite_recipes` / `set_favorite_recipe` ✏️ | Oblíbené recepty. |
-| `list_my_recipes` | Recepty, které jste sami vytvořili („Mnou vytvořené“), od nejnovějších. |
-| `create_my_recipe` ✏️ | Vytvoří vlastní recept („Vytvořit recept“): název, porce, čas, suroviny (potraviny s množstvím na **celý** recept v jednotce dané potraviny) a kroky postupu; volitelně obtížnost, za tepla/za studena, jídla a odpočinek. Použitelný hned přes `log_recipe`; vidí ho jen váš účet (stav Pending). |
-| `update_my_recipe` ✏️ / `delete_my_recipe` ✏️ | Změní nebo smaže vlastní recept (katalogové se odmítnou). Suroviny a porce se mění spolu. Záznamy už zapsané ze smazaného receptu v jídelníčku zůstanou. |
+| `list_my_recipes` | Recepty, které jste sami vytvořili („Mnou vytvořené“), od nejnovějších, s váhou hotového jídla a živinami na 100 g. |
+| `create_my_recipe` ✏️ | Vytvoří vlastní recept („Vytvořit recept“): název, porce, čas, suroviny (potraviny s množstvím na **celý** recept v jednotce dané potraviny) a kroky postupu; volitelně `finished_weight_g` (váha celého hotového jídla na váze), obtížnost, za tepla/za studena, jídla a odpočinek. Použitelný hned přes `log_recipe`; vidí ho jen váš účet (stav Pending). |
+| `update_my_recipe` ✏️ / `delete_my_recipe` ✏️ | Změní nebo smaže vlastní recept (katalogové se odmítnou). Suroviny a porce se mění spolu. Je-li recept už v deníku, web změnu uloží jako nový recept (nové `recipe_id` a `slug`). Záznamy už zapsané ze smazaného receptu v jídelníčku zůstanou. |
 
 Aktivity (z hodinek nebo telefonu) ukazuje `get_day`; webová aplikace nemá způsob, jak je přidat, takže na to nástroj není.
 
@@ -130,6 +130,7 @@ Aktivity (z hodinek nebo telefonu) ukazuje `get_day`; webová aplikace nemá zp�
 | „Řízek s bramborem v restauraci, asi 900 kcal.“ | `log_custom_food` |
 | „Najdi večeři do 500 kcal s 35 g bílkovin a zapiš jednu porci.“ | `search_recipes` → `log_recipe` |
 | „Jak se ten recept dělá?“ | `get_recipe` |
+| „Snědl jsem 220 g domácí pizzy k večeři.“ | `log_recipe` (`grams`) |
 | „Zapiš moje uložené jídlo ‚Rohlík s šunkou‘ ke svačině.“ | `list_my_meals` → `log_my_meal` |
 | „Zapiš váhu 81,7 kg.“ | `log_body_measurements` |
 | „Nastav bílkoviny na 170 g.“ | `get_goals` → `update_goals` (po vašem souhlasu) |
@@ -147,6 +148,15 @@ Aktivity (z hodinek nebo telefonu) ukazuje `get_day`; webová aplikace nemá zp�
 - Pitný režim: webová aplikace zapisuje u každého nápoje záznam o pití, API ne. Tento server to dělá také (a drží ho v souladu při úpravě, smazání i kopírování). Selže-li jen tento záznam, řádek jídelníčku zůstane a výsledek nese varování.
 - Každé datum se před odesláním ověří jako skutečný den v kalendáři. „Dnes“ je datum v Europe/Prague.
 - `log_food`, `log_recipe`, `copy_meal` a `log_my_meal` jsou označené jako neidempotentní a popisy to říkají. Po vypršení času chyba zápisu uvádí, že se mohl provést, a vyžaduje kontrolu přes `get_day`.
+
+### Recepty v gramech
+
+Web nemá volání, které by u receptu přijalo gramy. Řádek receptu se ukládá jako počet **porcí** (`portion_size`, nejvýš 4 desetinná místa) a jen ten určuje živiny; `in_cooked_grams` je pouze celočíselný popisek, který deník zobrazuje. Proto `log_recipe` / `update_diary_entry` s `grams` přepočítají: `porce = gramy / gramy jedné porce hotového jídla` a odešlou porce spolu se zaokrouhlenými gramy jako popiskem. Váha jedné porce je v tomto pořadí:
+
+1. váha, kterou autor nastavil u receptu („Recept v gramech“; u vlastních receptů `finished_weight_g`), přesná;
+2. jinak odhad ze surovin tak, jak ho počítá dialog deníku na webu (každá surovina krát koeficient vaření její kategorie, jen u receptů „za tepla“). Web počítá suroviny v kusech a lžičkách tak, jak jsou, takže odhad může být dost vedle; odpověď to uvede a `finished_weight_g` to opraví.
+
+Recept, který nemá ani jedno, se pro gramy odmítne. Další omezení webu: porce se zaokrouhlují na 4 místa (u 220 g z porce 150 g chyba kolem 0,01 %); web drží jeden recept v jednom jídle jen jednou (druhý `log_recipe` téhož receptu ve stejném jídle se odmítne, použijte `update_diary_entry`); a recept, který už je v deníku, se při změně uloží jako nový (nové `recipe_id` a `slug`), starý zůstane u starých řádků.
 
 ### Limity, rate limit a cache
 

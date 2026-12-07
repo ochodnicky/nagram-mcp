@@ -23,6 +23,7 @@ import {
   currentCallContext,
   isRecord,
   num,
+  round,
   NagramAuthError,
   NagramError,
   NagramThrottledError,
@@ -52,6 +53,7 @@ import {
   parseWaterLog,
 } from './parse.js';
 import { kcalToKj, kjToKcal } from './nutrition.js';
+import { type CookingFactors, entryQuantity, gramsToPortions, MAX_GRAMS, portionsToGrams, recipeWeight, type RecipeWeight } from './recipe-weight.js';
 import { filterToQuery, filterToStored, isEmptyFilter, parseSavedFilter, type RecipeFilter, type SavedFilter } from './recipe-filter.js';
 import {
   type BodyInput,
@@ -75,6 +77,7 @@ import {
 export * from './util.js';
 export * from './types.js';
 export * from './recipe-filter.js';
+export * from './recipe-weight.js';
 
 const BASE = 'https://nagram.cz/api';
 const UA = 'Mozilla/5.0 (compatible; nagram-mcp)';
@@ -235,6 +238,8 @@ export interface RecipeInput {
   cookingType?: 'Warm' | 'Cold';
   mealTypes?: MealType[];
   noSideDish?: boolean;
+  /** Weight in grams of the WHOLE finished dish (what the scale says after cooking); null removes it. */
+  finishedWeightGrams?: number | null;
 }
 
 export interface GoalsInput {
@@ -270,6 +275,9 @@ export class NagramClient {
   private readonly dayCache = new Map<string, { at: number; day: DiaryDay }>();
   /** Bumped by every write; a read that started before one must not populate the cache (it may predate the write). */
   private generation = 0;
+  /** The site's cooking-weight factors (food category → factor); they hardly ever change, so they are kept for the session. */
+  private cookingFactors: { at: number; factors: CookingFactors | null } | null = null;
+  private factorsInFlight: Promise<CookingFactors | null> | null = null;
   /** Multi-step writes (find the meal, create it, add the line, mirror the water) run one at a time. */
   private writeChain: Promise<unknown> = Promise.resolve();
 
@@ -789,10 +797,19 @@ export class NagramClient {
       steps: this.recipeSteps(input.portions, input.steps),
     };
     this.addRecipeOptions(body, input);
+    if (typeof input.finishedWeightGrams === 'number') body['grams_per_portion'] = this.gramsPerPortion(input.finishedWeightGrams, input.portions);
     const { json } = await this.ok('/recipe', { method: 'POST', body });
     const recipe = isRecord(json) ? parseRecipe(json) : null;
     if (!recipe) throw new NagramError('The site created the recipe but sent no usable answer; check with list_my_recipes.');
     return recipe;
+  }
+
+  /** Weight of the whole cooked dish → the weight of one portion, the way the site stores it (4 decimals). */
+  private gramsPerPortion(totalGrams: number, portions: number): number {
+    if (!(totalGrams > 0) || totalGrams > MAX_GRAMS) throw new NagramError(`finished_weight_g must be greater than 0 and at most ${MAX_GRAMS}.`);
+    const perPortion = round(totalGrams / portions, 4);
+    if (perPortion === null || perPortion <= 0) throw new NagramError(`finished_weight_g ${totalGrams} is too small for ${portions} portions.`);
+    return perPortion;
   }
 
   private addRecipeOptions(body: Record<string, unknown>, input: Partial<RecipeInput>): void {
@@ -835,6 +852,11 @@ export class NagramClient {
       steps: this.recipeSteps(portions, steps),
     };
     this.addRecipeOptions(body, input);
+    // The site keeps the weight of a portion when it is left out. New quantities for a different portion count would then change the whole dish's weight,
+    // so unless a weight is given the weight of the whole dish stays as it was.
+    if (input.finishedWeightGrams === null) body['grams_per_portion'] = null;
+    else if (typeof input.finishedWeightGrams === 'number') body['grams_per_portion'] = this.gramsPerPortion(input.finishedWeightGrams, portions);
+    else if (current.grams_per_portion !== null && current.ideal_portions !== null && portions !== current.ideal_portions) body['grams_per_portion'] = this.gramsPerPortion(current.grams_per_portion * current.ideal_portions, portions);
     const { json } = await this.ok(`/recipe/${own.slug}`, { method: 'PATCH', body });
     const recipe = isRecord(json) ? parseRecipe(json) : null;
     if (!recipe) throw new NagramError('The site changed the recipe but sent no usable answer; check with get_recipe.');
@@ -1032,21 +1054,94 @@ export class NagramClient {
     return { date: input.date, meal_type: input.mealType, meal_id: mealId, created_meal: created, entry, warnings };
   }
 
-  async logRecipe(input: { recipe: string; portions: number; date: string; mealType: MealType }): Promise<LogResult> {
+  /**
+   * Logs a recipe by portions OR by grams of the finished dish (not both). The site only takes
+   * portions, so grams are converted with the weight of one portion (recipeWeight) and the whole
+   * grams are kept as the line's label, which is what the diary then shows.
+   */
+  async logRecipe(input: { recipe: string; portions?: number; grams?: number; date: string; mealType: MealType }): Promise<LogResult> {
     assertCalendarDate(input.date);
-    if (!(input.portions > 0)) throw new NagramError('portions must be greater than 0.');
+    if (input.portions !== undefined && input.grams !== undefined) throw new NagramError('Give portions or grams, not both.');
+    if (input.portions === undefined && input.grams === undefined) throw new NagramError('Say how much: portions or grams.');
+    if (input.portions !== undefined && !(input.portions > 0)) throw new NagramError('portions must be greater than 0.');
     const recipe = await this.getRecipe(input.recipe);
+    const body: Record<string, unknown> = { recipe: recipe.recipe_id };
+    const warnings: string[] = [];
+    if (input.grams !== undefined) {
+      const { portions, label, weight } = await this.convertGrams(recipe, input.grams);
+      body['portion_size'] = portions;
+      body['in_cooked_grams'] = label;
+      if (weight.source === 'estimated') warnings.push(`One portion of this recipe is estimated at ${weight.grams_per_portion} g (no finished weight is set on it), so ${input.grams} g became ${portions} portions. ${weight.notes.slice(1).join(' ')}`.trim());
+    } else {
+      body['portion_size'] = input.portions;
+    }
     const { mealId, created } = await this.ensureMeal(input.date, input.mealType);
+    body['meal'] = mealId;
     let json: unknown;
     try {
-      ({ json } = await this.ok('/meal_recipe', { method: 'POST', body: { meal: mealId, recipe: recipe.recipe_id, portion_size: input.portions } }));
+      ({ json } = await this.ok('/meal_recipe', { method: 'POST', body }));
     } catch (error) {
       if (created) await this.deleteMealQuietly(mealId);
+      // The site keeps a recipe at most once per meal block.
+      if (error instanceof NagramError && /already added/i.test(error.message)) {
+        throw new NagramError(`"${recipe.name}" is already in this ${input.mealType} (the site holds a recipe once per meal). Change its quantity with update_diary_entry (entry_id from get_day), or log it under another meal.`);
+      }
       throw error;
     }
     const entry = isRecord(json) ? parseRecipeEntry(json) : null;
     if (!entry) throw new NagramError('The site accepted the recipe but sent no usable answer; check the day with get_day before logging again.');
-    return { date: input.date, meal_type: input.mealType, meal_id: mealId, created_meal: created, entry, warnings: [] };
+    return { date: input.date, meal_type: input.mealType, meal_id: mealId, created_meal: created, entry, warnings };
+  }
+
+  /** The site's cooking-weight factors, or null when they cannot be read (an estimate is then not possible). Concurrent callers share one request. */
+  private cookedFactors(): Promise<CookingFactors | null> {
+    if (this.cookingFactors && Date.now() - this.cookingFactors.at < 6 * 3_600_000) return Promise.resolve(this.cookingFactors.factors);
+    this.factorsInFlight ??= this.fetchCookedFactors().finally(() => {
+      this.factorsInFlight = null;
+    });
+    return this.factorsInFlight;
+  }
+
+  private async fetchCookedFactors(): Promise<CookingFactors | null> {
+    let factors: CookingFactors | null = null;
+    try {
+      const { json } = await this.ok('/tag');
+      const raw = isRecord(json) && isRecord(json['cooked_weight_factors']) ? json['cooked_weight_factors'] : null;
+      if (raw) {
+        factors = {};
+        for (const [category, value] of Object.entries(raw)) {
+          const factor = num(value);
+          if (factor !== null && factor > 0) factors[category] = factor;
+        }
+      }
+    } catch (error) {
+      if (isFatal(error)) throw error;
+    }
+    if (factors !== null) this.cookingFactors = { at: Date.now(), factors };
+    return factors;
+  }
+
+  /** The weight of a recipe's finished dish (set by its author, else estimated from the ingredients); null when there is none. */
+  async weightOf(recipe: RecipeSummary | Recipe): Promise<RecipeWeight | null> {
+    if (recipe.grams_per_portion !== null) return recipeWeight(recipe, null);
+    const full: Recipe | null = 'ingredients' in recipe ? recipe : await this.getRecipe(recipe.slug).catch(error => (isFatal(error) ? Promise.reject(error) : null));
+    return full ? recipeWeight(full, await this.cookedFactors()) : null;
+  }
+
+  private async convertGrams(recipe: Recipe, grams: number): Promise<{ portions: number; label: number; weight: RecipeWeight }> {
+    if (!(grams > 0) || grams > MAX_GRAMS) throw new NagramError(`grams must be greater than 0 and at most ${MAX_GRAMS}.`);
+    const weight = await this.weightOf(recipe);
+    if (!weight) {
+      throw new NagramError(
+        `The site has no weight for the finished "${recipe.name}" and it cannot be worked out from the ingredients, so grams cannot be converted. Log portions instead, ` +
+          'or set the weight of the whole cooked dish on an own recipe (update_my_recipe finished_weight_g).',
+      );
+    }
+    try {
+      return { portions: gramsToPortions(grams, weight.grams_per_portion), label: Math.max(1, Math.round(grams)), weight };
+    } catch (error) {
+      throw new NagramError(error instanceof RangeError ? error.message : errorMessage(error));
+    }
   }
 
   /** Finds a diary line on a day, with the meal it sits in. */
@@ -1064,26 +1159,55 @@ export class NagramClient {
    * Changes the quantity of a line and/or moves it to another meal of the same day.
    * A drink's water log follows the new quantity; a meal left empty is removed.
    */
-  async updateEntry(input: { date: string; entryId: string; amount?: number; unit?: FoodUnit; portions?: number; mealType?: MealType }): Promise<{ entry: DiaryEntry; moved_to: string | null; warnings: string[] }> {
+  async updateEntry(input: { date: string; entryId: string; amount?: number; unit?: FoodUnit; portions?: number; grams?: number; mealType?: MealType }): Promise<{ entry: DiaryEntry; moved_to: string | null; warnings: string[] }> {
     assertCalendarDate(input.date);
-    if (input.amount === undefined && input.portions === undefined && input.mealType === undefined) {
-      throw new NagramError('Nothing to change: give a new amount or portions, a different meal_type, or both.');
+    if (input.amount === undefined && input.portions === undefined && input.grams === undefined && input.mealType === undefined) {
+      throw new NagramError('Nothing to change: give a new amount, portions or grams, a different meal_type, or both.');
     }
     const ctx = await this.findEntry(input.date, input.entryId);
     const { entry } = ctx;
     const body: Record<string, unknown> = {};
+    const warnings: string[] = [];
 
     // Everything that can be refused is checked before a meal block is created for a move.
     if (entry.kind === 'food') {
+      if (input.grams !== undefined) throw new NagramError('grams is for recipe lines. For a food line give amount with unit "g".');
       if (input.amount !== undefined || input.portions !== undefined) {
         const food = await this.getFood(entry.item_id);
         body['amount'] = this.resolveAmount(food, input);
       }
-    } else if (input.amount !== undefined || input.portions !== undefined) {
-      if (input.amount !== undefined && input.portions !== undefined) throw new NagramError('Give portions, not both amount and portions.');
-      const portions = input.portions ?? input.amount;
-      if (portions === undefined || !(portions > 0)) throw new NagramError('portions must be greater than 0.');
-      body['portion_size'] = portions;
+    } else if (input.amount !== undefined || input.portions !== undefined || input.grams !== undefined) {
+      if ([input.amount, input.portions, input.grams].filter(v => v !== undefined).length > 1) throw new NagramError('Give portions or grams, not both (amount means portions for a recipe line).');
+      const quantity = entryQuantity(entry);
+      if (input.grams !== undefined) {
+        if (!(input.grams > 0) || input.grams > MAX_GRAMS) throw new NagramError(`grams must be greater than 0 and at most ${MAX_GRAMS}.`);
+        // The weight of one portion: what the line itself says, else the recipe's.
+        let perPortion = quantity?.grams_per_portion ?? null;
+        let estimated = false;
+        if (perPortion === null && entry.recipe?.is_modification !== true) {
+          const weight = await this.weightOf(await this.getRecipe(entry.item_id));
+          perPortion = weight?.grams_per_portion ?? null;
+          estimated = weight?.source === 'estimated';
+        }
+        if (perPortion === null) {
+          throw new NagramError(
+            `The site has no weight for the finished "${entry.name}" and it cannot be worked out from its ingredients (it may be a modified recipe), so grams cannot be converted. Give portions instead.`,
+          );
+        }
+        try {
+          body['portion_size'] = gramsToPortions(input.grams, perPortion);
+        } catch (error) {
+          throw new NagramError(error instanceof RangeError ? error.message : errorMessage(error));
+        }
+        body['in_cooked_grams'] = Math.max(1, Math.round(input.grams));
+        if (estimated) warnings.push(`One portion of this recipe is estimated at ${perPortion} g (no finished weight is set on it).`);
+      } else {
+        const portions = input.portions ?? input.amount;
+        if (portions === undefined || !(portions > 0)) throw new NagramError('portions must be greater than 0.');
+        body['portion_size'] = portions;
+        // A line written in grams keeps its gram label in step with the new portions; with no known portion weight the stale label is dropped.
+        if (quantity?.logged_in === 'grams') body['in_cooked_grams'] = quantity.grams_per_portion !== null ? Math.max(1, portionsToGrams(portions, quantity.grams_per_portion)) : null;
+      }
     }
 
     let targetMeal = ctx.mealId;
@@ -1106,7 +1230,6 @@ export class NagramClient {
     const updated = isRecord(json) ? (entry.kind === 'food' ? parseFoodEntry(json) : parseRecipeEntry(json)) : null;
     if (!updated) throw new NagramError('The site accepted the change but sent no usable answer; check the day with get_day.');
 
-    const warnings: string[] = [];
     if (targetMeal !== ctx.mealId && ctx.mealEntryCount === 1) await this.deleteMealQuietly(ctx.mealId);
     if (entry.kind === 'food' && body['amount'] !== undefined) warnings.push(...(await this.updateMirror(ctx.day, updated)));
     return { entry: updated, moved_to: targetMeal !== ctx.mealId ? (input.mealType ?? null) : null, warnings };

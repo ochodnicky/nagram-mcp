@@ -83,6 +83,8 @@ export interface RecipeSummary {
   per_portion: Nutrients;
   /** The portion count the recipe was written for. */
   ideal_portions: number | null;
+  /** The weight of one portion of the FINISHED dish, when the author set it ("Recept v gramech"). Null: the site has no weight for it. */
+  grams_per_portion: number | null;
   /** "Approved" for the catalogue; the user's own recipes start as "Pending" (usable at once, visible to this account only). */
   status: string | null;
 }
@@ -101,9 +103,13 @@ export interface RecipeIngredient {
   unit: string;
   nutrients: Nutrients;
   counted: boolean;
+  /** The food category the site applies its cooking-weight factor to. */
+  category: string | null;
 }
 
 export interface Recipe extends RecipeSummary {
+  /** "Warm" recipes lose or gain weight in cooking (the site's factors); "Cold" ones do not. */
+  cooking_type: string | null;
   steps: string[];
   ingredients: RecipeIngredient[];
   diet_types: string[];
@@ -123,6 +129,19 @@ export interface DiaryEntry {
   approximate: boolean;
   /** Foods only: category that marks a drink (a water log mirrors those lines). */
   sub_food_category: string | null;
+  /** Recipe lines only: how the quantity was written down and what the site knows about the dish's weight. */
+  recipe?: RecipeLine;
+}
+
+/** What a recipe line of the diary says about its quantity. `amount` of the line is always the portions. */
+export interface RecipeLine {
+  portions: number | null;
+  /** Grams of the finished dish the user logged ("in_cooked_grams"); null when the line was logged in portions. */
+  cooked_grams: number | null;
+  /** Finished weight of one portion as the recipe states it; null when the recipe has none. */
+  grams_per_portion: number | null;
+  is_modification: boolean;
+  slug: string | null;
 }
 
 export interface DiaryMeal {

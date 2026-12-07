@@ -129,6 +129,8 @@ let ownName = '';
 let savedMealId = null;
 let filterId = null;
 let ownRecipeId = null;
+// A recipe already used in the diary is saved as a NEW recipe (new id and slug) when it is changed, and the old version is hidden from the lists but still there.
+const recipeVersionIds = new Set();
 // Ctrl-C must not leave the test days behind: turn it into a normal exception path so `finally` runs.
 process.on('SIGINT', () => {
   interrupted = true;
@@ -240,14 +242,42 @@ try {
   if (eggForMeal && gramFood) {
     const beforeR = (await client.listMyRecipes(50, 0)).total;
     const rec = await client.createRecipe({ name: 'ZZ nagram-mcp smoke recipe', portions: 2, timeMinutes: 10, ingredients: [{ foodId: eggForMeal.food_id, amount: 4, unit: 'piece' }, { foodId: gramFood.food_id, amount: 200, unit: 'g' }], steps: ['Step one.', 'Step two.'], difficulty: 'Easy', mealTypes: ['Lunch'] });
-    ownRecipeId = rec.recipe_id;
+    // The slug is what stays the same: the site gives a recipe that was used in the diary a new id when it is changed.
+    ownRecipeId = rec.slug;
+    recipeVersionIds.add(rec.recipe_id);
     ok('recipe created: per-portion nutrition, steps kept', rec.ideal_portions === 2 && rec.steps.length === 2 && rec.ingredients.length === 2 && rec.per_portion.kcal > 0, `${rec.per_portion.kcal} kcal/portion, ${rec.status}`);
     ok('it shows under "mine"', (await client.listMyRecipes(50, 0)).total === beforeR + 1);
-    ok('catalogue search does not show it (Pending)', !(await client.searchRecipes('ZZ nagram-mcp smoke', 5)).items.some(r => r.recipe_id === ownRecipeId));
+    ok('catalogue search does not show it (Pending)', !(await client.searchRecipes('ZZ nagram-mcp smoke', 5)).items.some(r => r.slug === ownRecipeId));
     const lr1 = await client.logRecipe({ recipe: rec.slug, portions: 1, date: testDay, mealType: 'Dinner' });
     ok('it can be logged', lr1.entry.nutrients.kcal === rec.per_portion.kcal);
     const up = await client.updateRecipe(rec.slug, { name: 'ZZ nagram-mcp smoke recipe 2', timeMinutes: 20 });
+    ownRecipeId = up.slug;
+    recipeVersionIds.add(up.recipe_id);
     ok('renaming keeps ingredients and steps', up.name.endsWith('recipe 2') && up.ingredients.length === 2 && up.steps.length === 2 && up.time_minutes === 20);
+    section('Recipes in grams');
+    const est = await client.weightOf(up);
+    ok('an own recipe with no set weight gets an estimate', est?.source === 'estimated' && est.grams_per_portion > 0, `${est?.grams_per_portion} g/portion`);
+    const withWeight = await client.updateRecipe(up.slug, { finishedWeightGrams: 300 });
+    ownRecipeId = withWeight.slug;
+    recipeVersionIds.add(withWeight.recipe_id);
+    ok('the weight of the cooked dish is stored per portion', withWeight.grams_per_portion === 150 && withWeight.ingredients.length === 2 && withWeight.steps.length === 2);
+    const wr = await client.weightOf(withWeight);
+    ok('weight, total and nutrition per 100 g', wr.source === 'recipe' && wr.total_grams === 300 && Math.abs(wr.per_100g.kcal - withWeight.per_portion.kcal * 100 / 150) < 0.15, `${wr.per_100g.kcal} kcal/100 g`);
+    const lg = await client.logRecipe({ recipe: withWeight.slug, grams: 225, date: testDay, mealType: 'Late_snack' }); // the site refuses one recipe twice in one meal; Snack is left to the copy check below
+    ok('225 g logs as 1.5 portions with the grams kept', lg.entry.amount === 1.5 && lg.entry.recipe.cooked_grams === 225 && Math.abs(lg.entry.nutrients.kcal - 1.5 * withWeight.per_portion.kcal) < 0.3, `${lg.entry.nutrients.kcal} kcal`);
+    const back = (await client.getDay(testDay, { fresh: true })).meals.flatMap(m => m.entries).find(e => e.entry_id === lg.entry.entry_id);
+    ok('the day returns both units and the recipe', back?.recipe.cooked_grams === 225 && back.recipe.grams_per_portion === 150 && back.recipe.slug === withWeight.slug);
+    const ug = await client.updateEntry({ date: testDay, entryId: lg.entry.entry_id, grams: 75 });
+    ok('changed to 75 g = 0.5 portion', ug.entry.amount === 0.5 && ug.entry.recipe.cooked_grams === 75);
+    const up2 = await client.updateEntry({ date: testDay, entryId: lg.entry.entry_id, portions: 2 });
+    ok('portions change keeps the gram label in step', up2.entry.amount === 2 && up2.entry.recipe.cooked_grams === 300);
+    const cat = await client.getRecipe(rs.items[0].slug);
+    const catW = await client.weightOf(cat);
+    ok('a catalogue recipe has a set or estimated weight (or says it has none)', catW === null || catW.grams_per_portion > 0, catW ? `${catW.source}, ${catW.grams_per_portion} g/portion` : 'none');
+    const cleared = await client.updateRecipe(withWeight.slug, { finishedWeightGrams: null });
+    ownRecipeId = cleared.slug;
+    recipeVersionIds.add(cleared.recipe_id);
+    ok('the weight can be removed again', cleared.grams_per_portion === null);
     let refusedCat = false;
     try {
       await client.deleteRecipe(rs.items[0].slug);
@@ -255,7 +285,7 @@ try {
       refusedCat = true;
     }
     ok('a catalogue recipe cannot be deleted', refusedCat);
-    await client.deleteRecipe(rec.slug);
+    await client.deleteRecipe(ownRecipeId);
     ownRecipeId = null;
     ok('deleted again, the logged line stays', (await client.listMyRecipes(50, 0)).total === beforeR && (await client.getDay(testDay)).meals.some(m => m.meal_type === 'Dinner' && m.entries.some(e => e.kind === 'recipe')));
   }
@@ -293,6 +323,14 @@ try {
       await client.deleteRecipe(ownRecipeId);
     } catch (e) {
       ok('delete test recipe', false, String(e.message));
+    }
+  }
+  // Old versions of the test recipe are hidden from the lists, so they are deleted by id (the days that used them are gone by now).
+  for (const id of recipeVersionIds) {
+    try {
+      await client.ok(`/recipe/${id}`, { method: 'DELETE' }, [404]);
+    } catch (e) {
+      ok('delete old test recipe version', false, String(e.message));
     }
   }
   if (filterId) {

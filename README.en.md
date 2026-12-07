@@ -57,7 +57,7 @@ Tools that **change the diary** are marked ✏️. The agent should call them on
 | `create_own_food` ✏️ | Add a food the database lacks, with nutrition per 100 g / 100 ml / 1 piece. It is stored on the site for your account only (status "Pending"); an identical one is reused, not duplicated. |
 | `log_food` ✏️ | Write an eating record: `amount` with `unit` exactly as the food is measured (`3` + `piece` for eggs), or `portions` of its default portion. A unit that does not match the food is **refused** instead of logged wrongly. Creates the meal slot when the day has none; a drink also gets its water log, like in the app. |
 | `log_custom_food` ✏️ | `create_own_food` and `log_food` in one step, for a restaurant dish or a value off a label. |
-| `log_recipe` ✏️ | Log portions of a catalogue recipe (nutrition scales with the portions). |
+| `log_recipe` ✏️ | Log a catalogue or own recipe as portions or as **grams** of the finished dish (`grams`, not both). The site only knows portions, so grams are converted with the weight of one portion of the cooked dish and the whole grams stay on the line as its label. |
 | `list_my_meals` / `log_my_meal` ✏️ | Your saved meals ("moje jídla") with totals; write one into a day as a new meal block. |
 | `create_my_meal` ✏️ | Create a saved meal from foods and amounts (the closest thing to your own recipe); the free-text `description` can hold the preparation steps. Built on a throw-away scratch day that is removed again; nothing is logged in the diary. |
 | `save_meal_from_diary` ✏️ | Save a meal that is already in the diary under a name. |
@@ -78,7 +78,7 @@ Tools that **change the diary** are marked ✏️. The agent should call them on
 
 | Tool | Purpose |
 |---|---|
-| `update_diary_entry` ✏️ | Change the quantity of one line (and keep a drink's water log in step) and/or move it to another meal of the same day. |
+| `update_diary_entry` ✏️ | Change the quantity of one line (and keep a drink's water log in step; for a recipe in portions or `grams`) and/or move it to another meal of the same day. |
 | `delete_diary_entry` ✏️ | Delete one line with its water log; the meal goes when it was the last line. Re-reads the day to confirm. |
 | `copy_meal` ✏️ | Copy a meal to another day or slot, as an extra block — or, with `replace`, over the target day's meal of that slot. Not idempotent. |
 | `copy_day` ✏️ | Copy a whole day. The site **replaces the meals** of the target day (its note and plain water logs stay), so a target with entries is refused unless `replace: true`. |
@@ -93,14 +93,14 @@ Tools that **change the diary** are marked ✏️. The agent should call them on
 |---|---|
 | `get_goals` | The goals of a day, the defaults new days start from, the goal type, the activity level, the plan. Personal fields (e-mail, address, birth date) are never returned. |
 | `update_goals` ✏️ | Change goals the way the app's form does: for one day or from that day on, and — when the day is today — the account defaults too. kcal and kJ are kept in step; only the given values change; the result shows before and after. |
-| `search_recipes` / `get_recipe` | Search the public recipe catalogue (nutrition **per portion**, time, difficulty) by name and/or the site's filters (meals, diet, vegan/vegetarian, calories, time, difficulty, warm/cold, order by protein/calories/…, foods to include or leave out); one recipe with ingredients and steps. |
+| `search_recipes` / `get_recipe` | Search the public recipe catalogue (nutrition **per portion**, time, difficulty) by name and/or the site's filters (meals, diet, vegan/vegetarian, calories, time, difficulty, warm/cold, order by protein/calories/…, foods to include or leave out); one recipe with ingredients, steps and the **weight of the finished dish** (grams per portion and in total, nutrition per 100 g). |
 | `list_recipe_filters` / `save_recipe_filter` ✏️ / `delete_recipe_filter` ✏️ | The recipe filters saved on the site ("Filtry"): list them, save a new one or replace one, delete one. `search_recipes` can apply one by name. |
 | `list_modified_recipes` | The catalogue recipes you saved a modified version of ("Modifikované recepty"), with the original. Read-only. |
 | `reorder_my_meals` ✏️ | Set the order of the saved meals ("moje jídla"). |
 | `list_favorite_recipes` / `set_favorite_recipe` ✏️ | Favourite recipes. |
-| `list_my_recipes` | The recipes you created yourself ("Mnou vytvořené"), newest first. |
-| `create_my_recipe` ✏️ | Create your own recipe ("Vytvořit recept"): name, portions, time, ingredients (foods with the quantity for the **whole** recipe, in each food's own unit) and cooking steps; optionally difficulty, warm/cold, meals, resting time. Usable at once with `log_recipe`; visible to your account only (status Pending). |
-| `update_my_recipe` ✏️ / `delete_my_recipe` ✏️ | Change or delete a recipe of your own (catalogue recipes are refused). Ingredients and portions are changed together. Lines already logged from a deleted recipe stay in the diary. |
+| `list_my_recipes` | The recipes you created yourself ("Mnou vytvořené"), newest first, with the weight of the finished dish and nutrition per 100 g. |
+| `create_my_recipe` ✏️ | Create your own recipe ("Vytvořit recept"): name, portions, time, ingredients (foods with the quantity for the **whole** recipe, in each food's own unit) and cooking steps; optionally `finished_weight_g` (the weight of the whole cooked dish on the scale), difficulty, warm/cold, meals, resting time. Usable at once with `log_recipe`; visible to your account only (status Pending). |
+| `update_my_recipe` ✏️ / `delete_my_recipe` ✏️ | Change or delete a recipe of your own (catalogue recipes are refused). Ingredients and portions are changed together. A recipe that is already in the diary is saved as a new recipe (new `recipe_id` and `slug`) when changed. Lines already logged from a deleted recipe stay in the diary. |
 
 Activities (from a watch or phone) are shown by `get_day`; the site's web app has no way to add them, so there is no tool for it.
 
@@ -130,6 +130,7 @@ Activities (from a watch or phone) are shown by `get_day`; the site's web app ha
 | "A restaurant schnitzel with potatoes, about 900 kcal." | `log_custom_food` |
 | "Find a dinner under 500 kcal with 35 g of protein and log one portion." | `search_recipes` → `log_recipe` |
 | "How is that recipe made?" | `get_recipe` |
+| "I ate 220 g of the homemade pizza for dinner." | `log_recipe` (`grams`) |
 | "Log my saved meal 'Rohlík s šunkou' for a snack." | `list_my_meals` → `log_my_meal` |
 | "Record my weight as 81.7 kg." | `log_body_measurements` |
 | "Set protein to 170 g." | `get_goals` → `update_goals` (after you agree) |
@@ -147,6 +148,15 @@ Activities (from a watch or phone) are shown by `get_day`; the site's web app ha
 - Hydration: the site's web app writes a water log for every drink line; the API does not. This server does it too (and keeps it in step on update, delete and copy). If only that log fails, the diary line is kept and the result carries a warning.
 - Every date is validated as a real calendar day before anything is sent. "Today" is the date in Europe/Prague.
 - `log_food`, `log_recipe`, `copy_meal` and `log_my_meal` are marked as not idempotent, and their descriptions say so. After a timeout a write's error says it may have landed and should be checked with `get_day`.
+
+### Recipes in grams
+
+The site has no call that takes grams for a recipe. A recipe line is stored as a number of **portions** (`portion_size`, at most 4 decimals), and that alone decides the nutrition; `in_cooked_grams` is only a whole-number label the diary shows. So `log_recipe` / `update_diary_entry` with `grams` convert: `portions = grams / grams of one portion of the finished dish`, and send the portions plus the rounded grams as the label. The weight of one portion is, in this order:
+
+1. the weight the recipe's author set ("Recept v gramech"; `finished_weight_g` on your own recipes), exact;
+2. otherwise estimated from the ingredients the way the site's own diary dialog does (each ingredient times the site's cooking factor of its food category, for "Warm" recipes only). The site counts ingredients given in pieces or teaspoons at face value, so such an estimate can be well off; the answer carries a warning, and `finished_weight_g` fixes it.
+
+A recipe with neither is refused for grams. Other site limits: portions are rounded to 4 decimals (about 0.01 % error at 220 g of a 150 g portion); the site keeps one recipe once per meal (a second `log_recipe` of the same recipe in the same meal is refused, use `update_diary_entry`); and a recipe already in the diary is saved as a new recipe (new `recipe_id` and `slug`) when changed, the old version staying behind the old lines.
 
 ### Limits, rate limit and cache
 
