@@ -7,6 +7,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `create_my_meal`, `save_meal_from_diary` and `delete_my_meal`: create and remove saved meals ("moje jídla") from foods and amounts, with a free-text description for preparation steps. 36 tools in total.
+
+### Fixed
+
+- Own-food figures are rounded to one decimal before they are sent; the site refuses more.
+- ChatGPT's client metadata document (private_key_jwt with `none` supported) is accepted as a public client.
+
 ## [0.1.0] - 2026-12-07
 
 First release: a self-hosted MCP server for [nagram.cz](https://nagram.cz), built

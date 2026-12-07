@@ -111,6 +111,7 @@ const testDay2 = shiftDate(testDay, 1);
 console.log(`test days: ${testDay} and ${testDay2}`);
 
 let ownFoodId = null;
+let savedMealId = null;
 // Ctrl-C must not leave the test days behind: turn it into a normal exception path so `finally` runs.
 process.on('SIGINT', () => {
   interrupted = true;
@@ -182,6 +183,22 @@ try {
   await client.setNote(testDay, 'smoke test');
   ok('note set', (await client.getDay(testDay)).note === 'smoke test');
 
+  section('Saved meals (own recipes)');
+  const eggForMeal = eggs.items.find(f => f.unit === 'piece');
+  if (eggForMeal) {
+    const before = (await client.listSavedMeals(50, 0)).total;
+    const sm = await client.createSavedMeal({ name: 'ZZ nagram-mcp smoke meal', description: 'test', mealType: 'Lunch', items: [{ foodId: eggForMeal.food_id, amount: 2, unit: 'piece' }, { foodId: ownFoodId, amount: 1, unit: 'piece' }] });
+    savedMealId = sm.meal_id;
+    ok('saved meal created with both foods', sm.entries.length === 2 && sm.name === 'ZZ nagram-mcp smoke meal', `${sm.totals.kcal} kcal`);
+    ok('it shows in the saved list', (await client.listSavedMeals(50, 0)).total === before + 1);
+    ok('the scratch day is gone', !(await client.getDay('2099-12-31', { fresh: true })).exists);
+    const lg = await client.logSavedMeal({ mealId: savedMealId, date: testDay, mealType: 'Late_snack' });
+    ok('it can be logged into a day', lg.entries.length === 2);
+    const del = await client.deleteSavedMeal(savedMealId);
+    savedMealId = null;
+    ok('and deleted again, the logged lines stay', del.name === 'ZZ nagram-mcp smoke meal' && (await client.listSavedMeals(50, 0)).total === before && (await client.getDay(testDay)).meals.some(m => m.meal_type === 'Late_snack'));
+  }
+
   section('Copy');
   let refused = false;
   try {
@@ -208,6 +225,13 @@ try {
       await client.deleteDay(d);
     } catch (e) {
       ok(`delete ${d}`, false, String(e.message));
+    }
+  }
+  if (savedMealId) {
+    try {
+      await client.deleteSavedMeal(savedMealId);
+    } catch (e) {
+      ok('delete saved test meal', false, String(e.message));
     }
   }
   if (ownFoodId) {

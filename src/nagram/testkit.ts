@@ -89,6 +89,9 @@ export class FakeSite {
   failWater = false;
   goals: Record<string, number> = { kilojoules: 8368, calories: 2000, protein: 150, carbohydrates: 200, fat: 60, fiber: 30, sugars: 50, saturated_fats: 20, salt: 5 };
   body = new Map<string, Record<string, unknown>>();
+  /** Saved meals ("moje jídla"), newest first, independent of any day. */
+  saved: SiteMeal[] = [];
+  savedNames = new Map<string, { name: string; description: string }>();
   /** Catalogue foods plus any own foods created during the test. */
   foods: Record<string, Record<string, unknown>> = { ...FOODS };
 
@@ -161,7 +164,9 @@ export class FakeSite {
 
   private findMeal(guid: string): { day: SiteDay; meal: SiteMeal; date: string } | undefined {
     for (const [date, day] of this.days) for (const meal of day.meals) if (meal.guid === guid) return { day, meal, date };
-    return undefined;
+    const saved = this.saved.find(m => m.guid === guid);
+    // A saved meal behaves like a meal that belongs to no day.
+    return saved ? { day: { guid: '', meals: this.saved, note: '', water: [] }, meal: saved, date: '' } : undefined;
   }
 
   private authorised(init: RequestInit): boolean {
@@ -245,7 +250,10 @@ export class FakeSite {
     }
     if ((m = /^\/meal\/([^/]+)$/.exec(path)) && method === 'DELETE') {
       const found = this.findMeal(m[1] as string);
-      if (found) found.day.meals = found.day.meals.filter(x => x !== found.meal);
+      if (found) {
+        if (found.date === '') this.saved = this.saved.filter(x => x !== found.meal);
+        else found.day.meals = found.day.meals.filter(x => x !== found.meal);
+      }
       return json(null, 204);
     }
     if ((m = /^\/meal\/([^/]+)\/duplicate_meal$/.exec(path))) {
@@ -365,7 +373,18 @@ export class FakeSite {
     if ((m = /^\/weight_trend\/([^/]+)$/.exec(path))) {
       return json({ macros: { calories: [{ x: '2026-11-10', y: 2000 }, { x: '2026-11-11', y: 1800.123 }], protein: [{ x: '2026-11-10', y: 150 }], total_water_intake: [{ x: '2026-11-10', y: 1.5 }], weight: [{ x: '2026-11-10', y: 82.4 }] } });
     }
-    if (path === '/meal/saved_user_meals') return json({ count: 0, results: [] });
+    if (path === '/meal/saved_user_meals') {
+      const results = this.saved.map(m => ({ ...this.mealOut(m), ...this.savedNames.get(m.guid) }));
+      return json({ count: results.length, results });
+    }
+    if ((m = /^\/meal\/([^/]+)\/save_user_meal$/.exec(path))) {
+      const src = this.findMeal(m[1] as string);
+      if (!src) return json({ detail: 'Not found.' }, 404);
+      const copy: SiteMeal = { guid: nextId(), meal_type: String(body['meal_type']), items: src.meal.items.map(i => ({ ...i, guid: nextId() })) };
+      this.saved.unshift(copy);
+      this.savedNames.set(copy.guid, { name: String(body['name']), description: String(body['description'] ?? '') });
+      return json({ ...this.mealOut(copy), ...this.savedNames.get(copy.guid) }, 201);
+    }
     if (path === '/meal_plan/set_water_goal') return json(null, 204);
     return json({ detail: `fake site has no route for ${method} ${path}` }, 404);
   }
