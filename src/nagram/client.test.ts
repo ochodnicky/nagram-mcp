@@ -4,7 +4,7 @@ import { strict as assert } from 'node:assert';
 import { afterEach, beforeEach, test } from 'node:test';
 import { NagramAuthError, NagramError, NagramThrottledError, describeError, todayPrague, shiftDate } from './client.js';
 import { NagramTimeoutError, withCallContext } from './client.js';
-import { BEER, CAN, EGG, FakeSite, RECIPE, SKYR, fakeJwt } from './testkit.js';
+import { BEER, CAN, EGG, FakeSite, RECIPE, RECIPE_GRAMS, SKYR, fakeJwt } from './testkit.js';
 
 let site: FakeSite;
 beforeEach(() => {
@@ -691,4 +691,170 @@ test('delete_my_recipe removes an own recipe by id or slug', async () => {
   assert.deepEqual(await c.deleteRecipe(r.slug), { name: 'Moje vejce' });
   assert.equal((await c.listMyRecipes(20, 0)).total, 0);
   await assert.rejects(() => c.deleteRecipe(r.recipe_id), /not one of your own recipes/);
+});
+
+// ------------------------------------------------------------------ recipes in grams
+
+const recipeBodies = (method: string): Array<Record<string, unknown>> => site.bodies.filter(b => b.path.startsWith('/meal_recipe') && b.method === method).map(b => b.body as Record<string, unknown>);
+
+test('log_recipe in grams converts to portions with the recipe\'s own weight and keeps the grams as the line\'s label', async () => {
+  const c = site.client();
+  const r = await c.logRecipe({ recipe: 'testovaci-pizza', grams: 225, date: FUTURE, mealType: 'Dinner' });
+  assert.deepEqual(recipeBodies('POST').map(b => [b['portion_size'], b['in_cooked_grams']]), [[1.5, 225]]);
+  assert.equal(r.entry.nutrients.kcal, 600);
+  assert.equal(r.entry.amount, 1.5, 'amount stays the portions');
+  assert.equal(r.entry.recipe?.cooked_grams, 225);
+  assert.deepEqual(r.warnings, []);
+  // read back from the day: the grams, the portions and the recipe it came from are all there
+  const day = await c.getDay(FUTURE);
+  const back = day.meals[0]?.entries[0];
+  assert.equal(back?.item_id, RECIPE_GRAMS);
+  assert.equal(back?.recipe?.cooked_grams, 225);
+  assert.equal(back?.recipe?.grams_per_portion, 150);
+  assert.equal(back?.recipe?.slug, 'testovaci-pizza');
+});
+
+test('grams that are not a whole number of portions keep four decimals; the label is a whole number', async () => {
+  const c = site.client();
+  const r = await c.logRecipe({ recipe: 'testovaci-pizza', grams: 100.4, date: FUTURE, mealType: 'Dinner' });
+  assert.deepEqual(recipeBodies('POST').map(b => [b['portion_size'], b['in_cooked_grams']]), [[0.6693, 100]]);
+  assert.equal(r.entry.amount, 0.6693);
+});
+
+test('without a set weight the weight of a portion is estimated like the site does, and the line says so', async () => {
+  const c = site.client();
+  const r = await c.logRecipe({ recipe: 'testovaci-kure', grams: 180, date: FUTURE, mealType: 'Lunch' });
+  // 150 g of chicken × the "Warm" cooking factor 0.8 = 120 g a portion
+  assert.deepEqual(recipeBodies('POST').map(b => [b['portion_size'], b['in_cooked_grams']]), [[1.5, 180]]);
+  assert.equal(r.entry.nutrients.kcal, 600);
+  assert.equal(r.warnings.length, 1);
+  assert.match(r.warnings[0] as string, /estimated at 120 g/);
+  assert.ok(site.calls.includes('GET /tag'));
+});
+
+test('portions still work as before and write no gram label', async () => {
+  const c = site.client();
+  const r = await c.logRecipe({ recipe: 'testovaci-pizza', portions: 2, date: FUTURE, mealType: 'Dinner' });
+  assert.deepEqual(recipeBodies('POST').map(b => Object.keys(b).sort()), [['meal', 'portion_size', 'recipe']]);
+  assert.equal(r.entry.nutrients.kcal, 800);
+  assert.equal(r.entry.recipe?.cooked_grams, null);
+});
+
+test('log_recipe refuses both or neither, nonsense grams and a recipe with no weight, before anything is written', async () => {
+  const c = site.client();
+  const noWeight = '00000000-0000-4000-8000-000000000066';
+  site.recipes[noWeight] = { ...(site.recipes[RECIPE] as Record<string, unknown>), guid: noWeight, slug: 'bez-vahy', name: 'Bez váhy', ingredients: [] };
+  const log = (extra: Record<string, unknown>) => c.logRecipe({ recipe: 'testovaci-pizza', date: FUTURE, mealType: 'Dinner', ...extra } as never);
+  await assert.rejects(() => log({ portions: 1, grams: 150 }), /portions or grams, not both/);
+  await assert.rejects(() => log({}), /portions or grams/);
+  await assert.rejects(() => log({ grams: 0 }), /greater than 0/);
+  await assert.rejects(() => log({ grams: 60000 }), /at most 50000/);
+  await assert.rejects(() => log({ grams: 0.001 }), /less than the site can record/);
+  await assert.rejects(() => log({ portions: 0 }), /portions must be greater than 0/);
+  await assert.rejects(() => c.logRecipe({ recipe: 'bez-vahy', grams: 100, date: FUTURE, mealType: 'Dinner' }), /no weight for the finished "Bez váhy".*finished_weight_g/);
+  assert.equal(site.bodies.filter(b => b.path === '/meal' || b.path === '/meal_recipe').length, 0, 'no meal block or line was created');
+});
+
+test('update_diary_entry changes a recipe line to grams, whichever unit it was written in', async () => {
+  const c = site.client();
+  const byPortions = await c.logRecipe({ recipe: 'testovaci-pizza', portions: 1, date: FUTURE, mealType: 'Dinner' });
+  // the line carries the recipe's weight of a portion, so no recipe request is needed
+  const u = await c.updateEntry({ date: FUTURE, entryId: byPortions.entry.entry_id, grams: 300 });
+  assert.deepEqual(recipeBodies('PATCH').map(b => [b['portion_size'], b['in_cooked_grams']]), [[2, 300]]);
+  assert.equal(u.entry.nutrients.kcal, 800);
+  assert.equal(u.entry.recipe?.cooked_grams, 300);
+
+  // a recipe with no set weight: the estimate is used
+  const est = await c.logRecipe({ recipe: 'testovaci-kure', portions: 1, date: FUTURE, mealType: 'Lunch' });
+  const u2 = await c.updateEntry({ date: FUTURE, entryId: est.entry.entry_id, grams: 60 });
+  assert.equal(u2.entry.amount, 0.5);
+  assert.equal(u2.entry.recipe?.cooked_grams, 60);
+  assert.match(u2.warnings.join(' '), /estimated at 120 g/);
+});
+
+test('a line written in grams keeps its label in step when the portions change; one in portions gets none', async () => {
+  const c = site.client();
+  const g = await c.logRecipe({ recipe: 'testovaci-pizza', grams: 150, date: FUTURE, mealType: 'Dinner' });
+  const u = await c.updateEntry({ date: FUTURE, entryId: g.entry.entry_id, portions: 2 });
+  assert.equal(u.entry.recipe?.cooked_grams, 300, 'not the stale 150');
+  assert.equal(u.entry.nutrients.kcal, 800);
+
+  // no set weight: the portion weight comes from the label itself (180 g = 1.5 portions → 120 g)
+  const e = await c.logRecipe({ recipe: 'testovaci-kure', grams: 180, date: FUTURE, mealType: 'Lunch' });
+  const u2 = await c.updateEntry({ date: FUTURE, entryId: e.entry.entry_id, amount: 2 });
+  assert.equal(u2.entry.recipe?.cooked_grams, 240);
+
+  const p = await c.logRecipe({ recipe: 'testovaci-pizza', portions: 1, date: FUTURE, mealType: 'Snack' });
+  const u3 = await c.updateEntry({ date: FUTURE, entryId: p.entry.entry_id, portions: 2 });
+  assert.equal(u3.entry.recipe?.cooked_grams, null);
+  assert.ok(!('in_cooked_grams' in (recipeBodies('PATCH').at(-1) as object)), 'a portions line is not given a label');
+});
+
+test('update_diary_entry: grams is for recipe lines and excludes portions', async () => {
+  const c = site.client();
+  const food = await c.logFood({ foodId: SKYR, amount: 100, unit: 'g', date: FUTURE, mealType: 'Breakfast' });
+  await assert.rejects(() => c.updateEntry({ date: FUTURE, entryId: food.entry.entry_id, grams: 50 }), /grams is for recipe lines/);
+  const r = await c.logRecipe({ recipe: 'testovaci-pizza', portions: 1, date: FUTURE, mealType: 'Dinner' });
+  await assert.rejects(() => c.updateEntry({ date: FUTURE, entryId: r.entry.entry_id, grams: 50, portions: 1 }), /not both/);
+  await assert.rejects(() => c.updateEntry({ date: FUTURE, entryId: r.entry.entry_id, grams: 0 }), /greater than 0/);
+  assert.equal(recipeBodies('PATCH').length, 0);
+});
+
+test('the weight of an own recipe: set when created, estimated otherwise, kept or changed when the recipe changes', async () => {
+  const c = site.client();
+  const base = { name: 'Domácí pizza', portions: 2, timeMinutes: 20, steps: ['Upeč.'] };
+  const own = await c.createRecipe({ ...base, ingredients: [{ foodId: SKYR, amount: 400, unit: 'g' }], finishedWeightGrams: 300 });
+  assert.equal(own.grams_per_portion, 150);
+  assert.equal((site.bodies.find(b => b.path === '/recipe' && b.method === 'POST')?.body as Record<string, unknown>)['grams_per_portion'], 150);
+  assert.equal((await c.weightOf(own))?.total_grams, 300);
+
+  // the same weight is what log_recipe converts with
+  const logged = await c.logRecipe({ recipe: own.slug, grams: 75, date: FUTURE, mealType: 'Dinner' });
+  assert.equal(logged.entry.amount, 0.5);
+
+  // leaving it out keeps it; null removes it; new quantities for a new portion count keep the weight of the whole dish
+  const renamed = await c.updateRecipe(own.slug, { name: 'Domácí pizza 2' });
+  assert.equal(renamed.grams_per_portion, 150);
+  assert.ok(!('grams_per_portion' in ((site.bodies.filter(b => b.method === 'PATCH' && b.path.startsWith('/recipe/')).at(-1)?.body ?? {}) as object)));
+  const three = await c.updateRecipe(own.slug, { portions: 3, ingredients: [{ foodId: SKYR, amount: 600, unit: 'g' }] });
+  assert.equal(three.grams_per_portion, 100, '300 g over 3 portions');
+  const heavier = await c.updateRecipe(own.slug, { finishedWeightGrams: 450 });
+  assert.equal(heavier.grams_per_portion, 150);
+  const none = await c.updateRecipe(own.slug, { finishedWeightGrams: null });
+  assert.equal(none.grams_per_portion, null);
+  assert.equal((await c.weightOf(none))?.source, 'estimated');
+  await assert.rejects(() => c.updateRecipe(own.slug, { finishedWeightGrams: 0 }), /finished_weight_g must be greater than 0/);
+  await assert.rejects(() => c.createRecipe({ ...base, ingredients: [{ foodId: SKYR, amount: 400, unit: 'g' }], finishedWeightGrams: 60000 }), /at most 50000/);
+});
+
+test('catalogue and list results carry a weight only when the recipe itself has one; the factors are fetched once', async () => {
+  const c = site.client();
+  assert.equal((await c.getRecipe('testovaci-pizza')).grams_per_portion, 150);
+  assert.equal((await c.getRecipe('testovaci-kure')).grams_per_portion, null);
+  const page = await c.searchRecipes('kure', 5);
+  assert.equal(page.items[0]?.grams_per_portion, null);
+  await c.weightOf(await c.getRecipe('testovaci-kure'));
+  await c.weightOf(await c.getRecipe('testovaci-kure'));
+  assert.equal(site.calls.filter(x => x === 'GET /tag').length, 1);
+});
+
+test('the site holds a recipe once per meal: log_recipe says so and leaves no empty meal behind', async () => {
+  const c = site.client();
+  await c.logRecipe({ recipe: 'testovaci-pizza', grams: 150, date: FUTURE, mealType: 'Dinner' });
+  await assert.rejects(() => c.logRecipe({ recipe: 'testovaci-pizza', grams: 75, date: FUTURE, mealType: 'Dinner' }), /already in this Dinner.*update_diary_entry/);
+  const other = await c.logRecipe({ recipe: 'testovaci-pizza', grams: 75, date: FUTURE, mealType: 'Snack' });
+  assert.equal(other.entry.amount, 0.5);
+  assert.deepEqual((await c.getDay(FUTURE)).meals.map(m => m.meal_type).sort(), ['Dinner', 'Snack']);
+});
+
+test('listing many recipes without a set weight asks the site for the cooking factors once', async () => {
+  const c = site.client();
+  const base = { name: 'Rychlé', portions: 2, timeMinutes: 5, steps: ['x'], ingredients: [{ foodId: SKYR, amount: 200, unit: 'g' as const }] };
+  for (const name of ['Jedna', 'Dva', 'Tři']) await c.createRecipe({ ...base, name, cookingType: 'Warm' });
+  const mine = await c.listMyRecipes(50, 0);
+  const weights = await Promise.all(mine.items.map(r => c.weightOf(r)));
+  assert.equal(weights.length, 3);
+  assert.ok(weights.every(w => w?.source === 'estimated'));
+  assert.equal(site.calls.filter(x => x === 'GET /tag').length, 1);
+  await assert.rejects(() => c.createRecipe({ ...base, portions: 100, finishedWeightGrams: 0.001 }), /too small/);
 });

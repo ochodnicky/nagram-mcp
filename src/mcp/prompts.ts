@@ -72,7 +72,7 @@ export function registerPrompts(server: McpServer): void {
         `Suggest what I could eat for ${meal ?? 'my next meal'} today using my NaGram diary. Wishes: ${wishes ?? 'none'}. Reply in the language I write in.\n\n` +
           `1. Call get_day for today: read what is left of energy, protein, carbohydrates and fat (progress.remaining). Remember that a nutrient goal is a target, not an obligation to fill every gram.\n` +
           `2. Call search_recipes with the filters that fit (meal_types, kcal_max from what is left, order_by protein with order_direction desc, dietary_preference...) and, for what filters cannot say, two or three different Czech search terms; keep recipes whose nutrition_per_portion fits the remaining amounts.\n` +
-          `3. Offer at most three options with their per-portion numbers and how they fit. Do not log anything; ask which one I choose and whether to log it with log_recipe (and how many portions).`,
+          `3. Offer at most three options with their per-portion numbers and how they fit. Do not log anything; ask which one I choose and whether to log it with log_recipe (and how many portions, or grams of the finished dish).`,
       ),
   );
 }

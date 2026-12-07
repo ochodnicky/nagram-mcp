@@ -375,3 +375,81 @@ test('recipe input schemas reject what the site would refuse', () => {
   assert.equal(schema.safeParse({ ...ok1, steps: [] }).success, false);
   assert.equal(schema.safeParse({ ...ok1, ingredients: [{ food_id: 'a', amount: 1 }] }).success, false);
 });
+
+// ------------------------------------------------------------------ recipes in grams
+
+test('log_recipe in grams answers in both units, and get_day / get_diary_range show how the line was written', async () => {
+  const out = await ok('log_recipe', { recipe: 'testovaci-pizza', grams: 225, meal_type: 'Dinner', date: FUTURE });
+  const wire = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T; // what a client receives: no undefined keys
+  assert.deepEqual(
+    wire({ ...out['logged'], entry_id: undefined, nutrients: out['logged'].nutrients.kcal }),
+    { kind: 'recipe', name: 'Testovací pizza', amount: 1.5, unit: 'portion', logged_in: 'grams', portions: 1.5, grams: 225, grams_per_portion: 150, nutrients: 600 },
+  );
+  assert.equal(out['warnings'], undefined);
+
+  const portions = await ok('log_recipe', { recipe: 'testovaci-pizza', portions: 1, meal_type: 'Snack', date: FUTURE });
+  assert.equal(portions['logged'].logged_in, 'portions');
+  assert.equal(portions['logged'].grams, 150, 'a portions line shows what it weighs when the recipe says');
+
+  const d = await ok('get_day', { date: FUTURE });
+  const lines = d['meals'].flatMap((m: { entries: unknown[] }) => m.entries) as Array<Record<string, unknown>>;
+  assert.deepEqual(lines.map(l => [l['logged_in'], l['portions'], l['grams']]).sort(), [['grams', 1.5, 225], ['portions', 1, 150]]);
+  assert.ok(lines.every(l => l['unit'] === 'portion'), 'amount and unit stay as they were');
+
+  const range = await ok('get_diary_range', { from: FUTURE, to: FUTURE });
+  assert.equal(range['days'][0].meals.flatMap((m: { entries: unknown[] }) => m.entries).find((e: Record<string, unknown>) => e['logged_in'] === 'grams').grams, 225);
+  const brief = await ok('get_diary_range', { from: FUTURE, to: FUTURE, detail: 'brief' });
+  assert.deepEqual(brief['days'][0].meals.flatMap((m: { entries: string[] }) => m.entries).sort(), ['Testovací pizza 1 portion', 'Testovací pizza 225 g']);
+});
+
+test('log_recipe: portions or grams, never both, and a recipe without weight says what is missing', async () => {
+  const both = await call('log_recipe', { recipe: 'testovaci-pizza', portions: 1, grams: 100, meal_type: 'Dinner', date: FUTURE });
+  assert.equal(both.isError, true);
+  assert.match(both.content[0]?.text ?? '', /not both/);
+  const none = await call('log_recipe', { recipe: 'testovaci-pizza', meal_type: 'Dinner', date: FUTURE });
+  assert.equal(none.isError, true);
+  assert.equal(tools.get('log_recipe')!.config.inputSchema!.safeParse({ recipe: 'x', portions: 1, meal_type: 'Lunch' }).success, true, 'portions alone is still valid');
+  assert.equal(tools.get('log_recipe')!.config.inputSchema!.safeParse({ recipe: 'x', grams: 200, meal_type: 'Lunch' }).success, true);
+  assert.equal(tools.get('log_recipe')!.config.inputSchema!.safeParse({ recipe: 'x', grams: -1, meal_type: 'Lunch' }).success, false);
+  assert.equal((await ok('get_day', { date: FUTURE }))['entry_count'], 0);
+});
+
+test('get_recipe and list_my_recipes give the weight of the dish and the nutrition per 100 g', async () => {
+  const set = await ok('get_recipe', { recipe: 'testovaci-pizza' });
+  assert.deepEqual(
+    JSON.parse(JSON.stringify({ ...set['weight'], nutrition_per_100g: { kcal: set['weight'].nutrition_per_100g.kcal, protein: set['weight'].nutrition_per_100g.protein } })),
+    { source: 'set on the recipe', grams_per_portion: 150, total_grams: 300, nutrition_per_100g: { kcal: 266.7, protein: 13.3 } },
+  );
+  const est = await ok('get_recipe', { recipe: 'testovaci-kure' });
+  assert.equal(est['weight'].source, 'estimated from the ingredients');
+  assert.equal(est['weight'].grams_per_portion, 120);
+  assert.equal(est['weight'].nutrition_per_100g.kcal, 333.3);
+  assert.match(est['weight'].notes[0], /estimated/);
+
+  const created = await ok('create_my_recipe', { name: 'Domácí pizza', portions: 2, time_minutes: 20, ingredients: [{ food_id: SKYR, amount: 400, unit: 'g' }], steps: ['Upeč.'], finished_weight_g: 300 });
+  assert.equal(created['created'].weight.source, 'set on the recipe');
+  assert.equal(created['created'].weight.total_grams, 300);
+  const plain = await ok('create_my_recipe', { name: 'Bez váhy', portions: 2, time_minutes: 20, ingredients: [{ food_id: SKYR, amount: 400, unit: 'g' }], steps: ['Upeč.'] });
+  assert.equal(plain['created'].weight.source, 'estimated from the ingredients');
+
+  const list = await ok('list_my_recipes', {});
+  assert.deepEqual(list['results'].map((r: Record<string, any>) => [r['name'], r['weight'].source, r['weight'].grams_per_portion]), [['Bez váhy', 'estimated from the ingredients', 200], ['Domácí pizza', 'set on the recipe', 150]]);
+  const fast = await ok('list_my_recipes', { include_weight: false });
+  assert.deepEqual(fast['results'].map((r: Record<string, any>) => r['weight'] !== undefined), [false, true], 'only a weight the recipe itself carries');
+
+  // and it is what the own recipe is logged with
+  const logged = await ok('log_recipe', { recipe: created['created'].slug, grams: 150, meal_type: 'Dinner', date: FUTURE });
+  assert.equal(logged['logged'].portions, 1);
+
+  const cleared = await ok('update_my_recipe', { recipe: created['created'].slug, finished_weight_g: null });
+  assert.equal(cleared['updated'].weight.source, 'estimated from the ingredients');
+});
+
+test('update_diary_entry changes a recipe line to grams', async () => {
+  const logged = await ok('log_recipe', { recipe: 'testovaci-pizza', portions: 1, meal_type: 'Dinner', date: FUTURE });
+  const out = await ok('update_diary_entry', { entry_id: logged['logged'].entry_id, date: FUTURE, grams: 75 });
+  assert.equal(out['updated'].portions, 0.5);
+  assert.equal(out['updated'].grams, 75);
+  assert.equal(out['updated'].logged_in, 'grams');
+  assert.equal(out['updated'].nutrients.kcal, 200);
+});

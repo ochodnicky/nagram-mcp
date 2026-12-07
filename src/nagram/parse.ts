@@ -27,6 +27,7 @@ import { isRecord, num, round } from './util.js';
 type Raw = Record<string, unknown>;
 
 const str = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
+const positive = (n: number | null): number | null => (n !== null && n > 0 ? n : null);
 const rawList = (v: unknown): Raw[] => (Array.isArray(v) ? v.filter(isRecord) : []);
 
 export const unitOf = (weightUnits: unknown): string => {
@@ -104,6 +105,7 @@ export function parseRecipeSummary(raw: Raw): RecipeSummary | null {
     meal_types: Array.isArray(raw['meal_types']) ? raw['meal_types'].filter((m): m is string => typeof m === 'string') : [],
     per_portion: rounded(recipeNutrients(raw)),
     ideal_portions: num(raw['portion_size']),
+    grams_per_portion: positive(num(raw['grams_per_portion'])),
     status: str(raw['status']),
   };
 }
@@ -134,9 +136,11 @@ export function parseRecipe(raw: Raw): Recipe | null {
     unit: unitOf(i['weight_units']),
     nutrients: isRecord(i['macros']) ? rounded(lineNutrients(i['macros'])) : emptyNutrients(),
     counted: i['count_macros'] !== false,
+    category: str(i['sub_food_category']),
   }));
   return {
     ...summary,
+    cooking_type: str(raw['cooking_type']),
     steps,
     ingredients,
     diet_types: Array.isArray(raw['diet_types']) ? raw['diet_types'].filter((d): d is string => typeof d === 'string') : [],
@@ -176,6 +180,13 @@ export function parseRecipeEntry(raw: Raw): DiaryEntry | null {
     nutrients: rounded(recipeNutrients(raw)),
     approximate: false,
     sub_food_category: null,
+    recipe: {
+      portions: num(raw['portion_size']),
+      cooked_grams: positive(num(raw['in_cooked_grams'])),
+      grams_per_portion: positive(num(raw['grams_per_portion'])),
+      is_modification: raw['is_modification'] === true,
+      slug: str(raw['slug']),
+    },
   };
 }
 

@@ -19,6 +19,10 @@ export const SKYR = uuid(2);
 export const BEER = uuid(3);
 export const RECIPE = uuid(4);
 export const CAN = uuid(5);
+/** A catalogue recipe with a finished weight (150 g a portion). */
+export const RECIPE_GRAMS = uuid(6);
+/** Food category the fake site gives a cooking factor of 0.8. */
+export const MEAT_CATEGORY = uuid(60);
 
 /** A signed-looking JWT whose payload carries `exp` and a fake user guid. */
 export function fakeJwt(expiresInSeconds: number): string {
@@ -38,10 +42,17 @@ const FOODS: Record<string, Record<string, unknown>> = {
 
 const RECIPES: Record<string, Record<string, unknown>> = {
   [RECIPE]: {
-    guid: RECIPE, slug: 'testovaci-kure', name: 'Testovací kuře', time_minutes: 30, difficulty: 'Easy', meal_types: ['Lunch'], portion_size: 2,
+    guid: RECIPE, slug: 'testovaci-kure', name: 'Testovací kuře', time_minutes: 30, difficulty: 'Easy', meal_types: ['Lunch'], portion_size: 2, cooking_type: 'Warm', grams_per_portion: null,
     calories_in_total: '400.0', protein_in_total: '30.0', carbohydrates_in_total: '20.0', fat_in_total: '15.0', fiber_in_total: '3.0', sugars_in_total: '4.0', saturated_fats_in_total: '5.0', salt_in_total: '1.0',
     steps: { '0': { step_text: 'Ideální počet porcí 2.' }, '1': { step_text: 'Uvař.' }, '2': { step_text: 'Podávej.' } },
-    ingredients: [{ name: 'Kuře', amount: '150.00', weight_units: 'Gram', count_macros: true, macros: { calories: 200, protein: 30 } }],
+    ingredients: [{ name: 'Kuře', amount: '150.00', weight_units: 'Gram', count_macros: true, sub_food_category: MEAT_CATEGORY, macros: { calories: 200, protein: 30 } }],
+    diet_types: ['Without restrictions'],
+  },
+  [RECIPE_GRAMS]: {
+    guid: RECIPE_GRAMS, slug: 'testovaci-pizza', name: 'Testovací pizza', time_minutes: 45, difficulty: 'Easy', meal_types: ['Dinner'], portion_size: 2, cooking_type: 'Warm', grams_per_portion: '150.0000',
+    calories_in_total: '400.0', protein_in_total: '20.0', carbohydrates_in_total: '50.0', fat_in_total: '12.0', fiber_in_total: '3.0', sugars_in_total: '4.0', saturated_fats_in_total: '5.0', salt_in_total: '1.0',
+    steps: { '0': { step_text: 'Ideální počet porcí 2.' }, '1': { step_text: 'Upeč.' } },
+    ingredients: [{ name: 'Těsto', amount: '200.00', weight_units: 'Gram', count_macros: true, sub_food_category: uuid(61), macros: { calories: 400, protein: 20 } }],
     diet_types: ['Without restrictions'],
   },
 };
@@ -52,6 +63,8 @@ interface SiteItem {
   recipe_guid?: string;
   amount?: number;
   portion_size?: number;
+  /** Grams of the finished dish, the label next to the portions. */
+  in_cooked_grams?: number | null;
 }
 interface SiteMeal {
   guid: string;
@@ -146,10 +159,19 @@ export class FakeSite {
     const k = item.portion_size ?? 1;
     const scale = (v: unknown) => Math.round(Number(v) * k * 10) / 10;
     return {
-      guid: item.guid, recipe_guid: r['guid'], slug: r['slug'], name: r['name'], portion_size: k.toFixed(4), is_modification: false,
+      guid: item.guid, recipe_guid: r['guid'], slug: r['slug'], name: r['name'], portion_size: k.toFixed(4), is_modification: false, in_cooked_grams: item.in_cooked_grams ?? null, grams_per_portion: r['grams_per_portion'] ?? null,
       calories_in_total: scale(r['calories_in_total']), protein_in_total: scale(r['protein_in_total']), carbohydrates_in_total: scale(r['carbohydrates_in_total']), fat_in_total: scale(r['fat_in_total']),
       fiber_in_total: scale(r['fiber_in_total']), sugars_in_total: scale(r['sugars_in_total']), saturated_fats_in_total: scale(r['saturated_fats_in_total']), salt_in_total: scale(r['salt_in_total']),
     };
+  }
+
+  /** The checks the real site makes on a recipe line: at most 4 decimals of portions, a whole number of grams, portions required to create. */
+  private badRecipeLine(body: Record<string, unknown>): Response | null {
+    const errors: Record<string, unknown[]> = {};
+    if (body['portion_size'] !== undefined && !/^\d+(\.\d{1,4})?$/.test(String(body['portion_size']))) errors['portion_size'] = [{ message: 'Ensure that there are no more than 4 decimal places.', code: 'max_decimal_places' }];
+    if (body['in_cooked_grams'] !== undefined && body['in_cooked_grams'] !== null && !Number.isInteger(body['in_cooked_grams'])) errors['in_cooked_grams'] = [{ message: 'A valid biginteger is required.', code: 'invalid' }];
+    if (body['recipe'] !== undefined && body['portion_size'] === undefined) errors['portion_size'] = [{ message: 'This field is required.', code: 'required' }];
+    return Object.keys(errors).length ? json(errors, 400) : null;
   }
 
   private mealOut(m: SiteMeal): Record<string, unknown> {
@@ -181,7 +203,7 @@ export class FakeSite {
     const guid = (cur?.['guid'] as string | undefined) ?? nextId();
     return {
       guid, slug: cur?.['slug'] ?? `${String(body['name']).toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${guid.slice(-8)}`, name: body['name'], status: 'Pending', own: true,
-      portion_size: portions, time_minutes: body['time_minutes'], resting_time: body['resting_time'] ?? null, difficulty: body['difficulty'] ?? 'Easy', cooking_type: body['cooking_type'] ?? 'Warm',
+      portion_size: portions, grams_per_portion: body['grams_per_portion'] === undefined ? (cur?.['grams_per_portion'] ?? null) : body['grams_per_portion'], time_minutes: body['time_minutes'], resting_time: body['resting_time'] ?? null, difficulty: body['difficulty'] ?? 'Easy', cooking_type: body['cooking_type'] ?? 'Warm',
       meal_types: body['meal_types'] ?? [], no_side_dish: body['no_side_dish'] ?? false, diet_types: ['Without restrictions'], steps: body['steps'], ingredients,
       calories_in_total: String(sum('calories')), protein_in_total: String(sum('protein')), carbohydrates_in_total: '0', fat_in_total: '0', fiber_in_total: '0', sugars_in_total: '0', saturated_fats_in_total: '0', salt_in_total: '0',
       creator: { email: 'leak@example.invalid' },
@@ -345,7 +367,10 @@ export class FakeSite {
     if (path === '/meal_recipe' && method === 'POST') {
       const found = this.findMeal(String(body['meal']));
       if (!found) return json({ meal: [{ message: 'Invalid pk', code: 'does_not_exist' }] }, 400);
-      const item: SiteItem = { guid: nextId(), recipe_guid: String(body['recipe']), portion_size: Number(body['portion_size']) };
+      const bad = this.badRecipeLine(body);
+      if (bad) return bad;
+      if (found.meal.items.some(i => i.recipe_guid === String(body['recipe']))) return json([{ message: 'Recipe already added.', code: 'RECIPE_ALREADY_ADDED' }], 400);
+      const item: SiteItem = { guid: nextId(), recipe_guid: String(body['recipe']), portion_size: Number(body['portion_size']), in_cooked_grams: (body['in_cooked_grams'] as number | undefined) ?? null };
       found.meal.items.push(item);
       return json(this.recipeLine(item), 201);
     }
@@ -357,6 +382,11 @@ export class FakeSite {
         return json(null, 204);
       }
       if (body['amount'] !== undefined) found.item.amount = Number(body['amount']);
+      if (m[1] === 'meal_recipe') {
+        const bad = this.badRecipeLine(body);
+        if (bad) return bad;
+        if (body['in_cooked_grams'] !== undefined) found.item.in_cooked_grams = body['in_cooked_grams'] as number | null;
+      }
       if (body['portion_size'] !== undefined) found.item.portion_size = Number(body['portion_size']);
       if (body['meal'] && body['meal'] !== found.meal.guid) {
         const target = this.findMeal(String(body['meal']));
@@ -462,6 +492,7 @@ export class FakeSite {
       this.userFilters[at] = { ...this.userFilters[at], ...body };
       return json(this.userFilters[at]);
     }
+    if (path === '/tag' && method === 'GET') return json({ tags: [], cooked_weight_factors: { [MEAT_CATEGORY]: 0.8 }, ordered_tags: { tags: [] } });
     if (path === '/recipe_modified' && method === 'GET') return json({ count: this.modified.length, results: this.modified });
     if (path === '/meal/set_meal_orders' && method === 'POST') {
       // Like the real site: an unknown id is ignored without a word.
