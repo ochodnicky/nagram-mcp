@@ -96,6 +96,12 @@ export class FakeSite {
   foods: Record<string, Record<string, unknown>> = { ...FOODS };
   /** Catalogue recipes plus the user's own (marked with `own`). */
   recipes: Record<string, Record<string, unknown>> = { ...RECIPES };
+  /** The user's saved recipe filters, as the profile lists them. */
+  userFilters: Array<Record<string, unknown>> = [];
+  /** Modified recipes ("Modifikované recepty"). */
+  modified: Array<Record<string, unknown>> = [
+    { guid: uuid(70), name: 'Zapečenky Modifikace', slug: 'zapecenky-modifikace-70', og_recipe_slug: 'zapecenky-b163d832', portion_size: '1.0000', calories_in_total: '100.0', protein_in_total: '10.0', carbohydrates_in_total: '10.0', fat_in_total: '1.0', fiber_in_total: '1.0', sugars_in_total: '0.0', saturated_fats_in_total: '0.0', salt_in_total: '0.0' },
+  ];
   /** Deleted recipes: diary lines logged from them keep their values (observed on the real site). */
   private archived: Record<string, Record<string, unknown>> = {};
 
@@ -395,6 +401,7 @@ export class FakeSite {
     if ((m = /^\/user\/([^/]+)$/.exec(path)) && method === 'GET') {
       return json({
         guid: m[1], email: 'leak@example.invalid', birth_date: '1990-01-01', street: 'Testovací 1', height: 180, sex: 'male', nutrition_goal: 'reduce', bmr_multiplier: '1.35',
+        filters: this.userFilters,
         premium: { ...this.goals, expiry_date: '2099-01-01T00:00:00Z', plan: { name: 'Prémium ročně' } },
       });
     }
@@ -437,6 +444,30 @@ export class FakeSite {
       this.saved.unshift(copy);
       this.savedNames.set(copy.guid, { name: String(body['name']), description: String(body['description'] ?? '') });
       return json({ ...this.mealOut(copy), ...this.savedNames.get(copy.guid) }, 201);
+    }
+    if (path === '/user_filter' && method === 'POST') {
+      const missing = ['name', 'diet_types', 'dietary_preference', 'dietary_goal'].filter(k => body[k] === undefined);
+      if (missing.length) return json(Object.fromEntries(missing.map(k => [k, [{ message: 'This field is required.', code: 'required' }]])), 400);
+      const f = { id: this.userFilters.length + 100, guid: nextId(), ...body };
+      this.userFilters.unshift(f);
+      return json(f, 201);
+    }
+    if ((m = /^\/user_filter\/([^/]+)$/.exec(path))) {
+      const at = this.userFilters.findIndex(f => f['guid'] === m![1]);
+      if (at < 0) return json({ detail: 'Not found.' }, 404);
+      if (method === 'DELETE') {
+        this.userFilters.splice(at, 1);
+        return json(null, 204);
+      }
+      this.userFilters[at] = { ...this.userFilters[at], ...body };
+      return json(this.userFilters[at]);
+    }
+    if (path === '/recipe_modified' && method === 'GET') return json({ count: this.modified.length, results: this.modified });
+    if (path === '/meal/set_meal_orders' && method === 'POST') {
+      // Like the real site: an unknown id is ignored without a word.
+      const order = new Map((body as unknown as Array<{ guid: string; order: number }>).map(o => [o.guid, o.order]));
+      this.saved.sort((a, b) => (order.get(a.guid) ?? 1e9) - (order.get(b.guid) ?? 1e9));
+      return json(null, 204);
     }
     if (path === '/meal_plan/set_water_goal') return json(null, 204);
     return json({ detail: `fake site has no route for ${method} ${path}` }, 404);

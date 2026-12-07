@@ -47,6 +47,7 @@ const EXPECTED = [
   'log_water', 'delete_water_log', 'set_water_goal', 'log_body_measurements', 'get_goals', 'update_goals',
   'search_recipes', 'get_recipe', 'list_favorite_recipes', 'set_favorite_recipe',
   'list_my_recipes', 'create_my_recipe', 'update_my_recipe', 'delete_my_recipe',
+  'list_recipe_filters', 'save_recipe_filter', 'delete_recipe_filter', 'list_modified_recipes', 'reorder_my_meals',
 ];
 
 test('every tool is registered, with an input schema and a description', () => {
@@ -58,8 +59,8 @@ test('every tool is registered, with an input schema and a description', () => {
 });
 
 test('annotations: reads are read-only, deleting and replacing tools are destructive, adding ones are not', () => {
-  const READS = ['search_food', 'get_food', 'find_food_by_barcode', 'list_my_foods', 'list_my_meals', 'get_day', 'get_diary_range', 'get_nutrient_ranking', 'get_stats_range', 'get_body_history', 'export_diary_csv', 'get_goals', 'search_recipes', 'get_recipe', 'list_favorite_recipes', 'list_my_recipes'];
-  const DESTRUCTIVE = ['update_diary_entry', 'delete_diary_entry', 'copy_meal', 'copy_day', 'delete_day', 'set_day_note', 'delete_water_log', 'set_water_goal', 'log_body_measurements', 'update_goals', 'delete_my_meal', 'update_my_recipe', 'delete_my_recipe'];
+  const READS = ['search_food', 'get_food', 'find_food_by_barcode', 'list_my_foods', 'list_my_meals', 'get_day', 'get_diary_range', 'get_nutrient_ranking', 'get_stats_range', 'get_body_history', 'export_diary_csv', 'get_goals', 'search_recipes', 'get_recipe', 'list_favorite_recipes', 'list_my_recipes', 'list_recipe_filters', 'list_modified_recipes'];
+  const DESTRUCTIVE = ['update_diary_entry', 'delete_diary_entry', 'copy_meal', 'copy_day', 'delete_day', 'set_day_note', 'delete_water_log', 'set_water_goal', 'log_body_measurements', 'update_goals', 'delete_my_meal', 'update_my_recipe', 'delete_my_recipe', 'save_recipe_filter', 'delete_recipe_filter', 'reorder_my_meals'];
   const ADDING = ['log_food', 'log_custom_food', 'log_recipe', 'log_my_meal', 'create_my_meal', 'save_meal_from_diary', 'create_my_recipe', 'log_water', 'create_own_food', 'set_favorite_food', 'set_favorite_recipe'];
   for (const name of READS) {
     assert.equal(tools.get(name)?.config.annotations?.['readOnlyHint'], true, name);
@@ -257,6 +258,112 @@ test('own recipes end to end through the tools: create, list, log, update, delet
   await ok('delete_my_recipe', { recipe: slug });
   assert.equal((await ok('list_my_recipes'))['total'], 0);
   assert.equal((await ok('get_day', { date: FUTURE }))['entry_count'], 1, 'logged lines stay');
+});
+
+test('search_recipes sends the site\'s filters, and needs a name or a filter', async () => {
+  const res = await ok('search_recipes', { meal_types: ['Dinner'], kcal_max: 500, time_max: 30, order_by: 'protein', order_direction: 'desc', diet: 'Gluten free', dietary_preference: 'Vegan', exclude_ingredients: [EGG], offset: 10 });
+  assert.equal(res['results'].length, 1);
+  const q = new URLSearchParams(site.calls.filter(c => c.startsWith('GET /recipe?')).at(-1)!.split('?')[1]);
+  assert.equal(q.get('meal_types'), 'Dinner');
+  assert.equal(q.get('calories__lte'), '500');
+  assert.equal(q.get('time_minutes__lte'), '30');
+  assert.equal(q.get('order'), '-protein_in_total');
+  assert.equal(q.get('diet_types'), 'Gluten free');
+  assert.equal(q.get('dietary_preference'), 'Vegan');
+  assert.equal(q.get('exclude_ingredients'), EGG);
+  assert.equal(q.get('offset'), '10');
+  assert.equal(q.get('status'), 'Approved');
+  assert.equal(q.get('search'), null);
+  assert.equal(q.get('calories__gte'), null, 'what is not asked for is not sent');
+  assert.equal((await call('search_recipes', {})).isError, true, 'no query and no filter');
+  assert.equal((await call('search_recipes', { kcal_max: 500, kcal_min: 600 })).isError, true);
+  assert.equal((await call('search_recipes', { must_ingredients: ['egg'] })).isError, true, 'foods are ids');
+  await ok('search_recipes', { query: 'Zapečené', order_by: 'newest' });
+  assert.equal(new URLSearchParams(site.calls.filter(c => c.startsWith('GET /recipe?')).at(-1)!.split('?')[1]).get('order'), '-created_at', 'newest first by default');
+  assert.equal(tools.get('search_recipes')!.config.inputSchema!.safeParse({ difficulty: ['Hard'] }).success, false);
+});
+
+test('saved recipe filters: save, list, search with one, replace, delete', async () => {
+  assert.deepEqual((await ok('list_recipe_filters'))['filters'], []);
+  const saved = (await ok('save_recipe_filter', { name: 'Rychlá večeře', meal_types: ['Dinner'], time_max: 30, kcal_max: 600, order_by: 'protein', order_direction: 'desc' }))['saved'];
+  assert.deepEqual(saved.criteria, { diet: 'Without restrictions', dietary_preference: 'All', dietary_goal: 'Weight maintain', meal_types: ['Dinner'], time_max: 30, kcal_max: 600, order_by: 'protein', order_direction: 'desc' });
+  const sent = site.bodies.find(b => b.path === '/user_filter')!.body as Record<string, any>;
+  assert.deepEqual(sent['time_minutes'], [10, 30], 'the site stores the form state: a slider range');
+  assert.deepEqual(sent['calorie_span'], [50, 600]);
+  assert.equal(sent['orderingVar'], 'protein_in_total');
+  assert.equal(sent['orderingDirection'], '-');
+  assert.equal(sent['cooking_type'].length, 2);
+  assert.equal(typeof sent['user'], 'string', 'the filter is tied to the account');
+  assert.equal((await ok('list_recipe_filters'))['filters'].length, 1);
+  await ok('search_recipes', { saved_filter: 'rychlá VEČEŘE', kcal_max: 450 });
+  const q = new URLSearchParams(site.calls.filter(c => c.startsWith('GET /recipe?')).at(-1)!.split('?')[1]);
+  assert.equal(q.get('time_minutes__lte'), '30');
+  assert.equal(q.get('calories__lte'), '450', 'what is given beats the saved filter');
+  assert.equal(q.get('order'), '-protein_in_total');
+  assert.equal((await call('save_recipe_filter', { name: 'RYCHLÁ večeře', time_max: 20 })).isError, true, 'same name twice');
+  assert.equal((await call('save_recipe_filter', { name: 'Moc', time_max: 500 })).isError, true, 'outside the sliders');
+  assert.equal((await call('save_recipe_filter', { name: 'Žádná', dietary_preference: 'Vegan' })).isError, undefined);
+  const replaced = (await ok('save_recipe_filter', { filter_id: saved.filter_id, name: 'Rychlá večeře 2', dietary_preference: 'Vegetarian' }))['saved'];
+  assert.equal(replaced.name, 'Rychlá večeře 2');
+  assert.equal(replaced.criteria.dietary_preference, 'Vegetarian');
+  assert.equal(replaced.criteria.time_max, undefined, 'a replace is a replace');
+  assert.equal((await call('save_recipe_filter', { filter_id: 'nope', name: 'x' })).isError, true);
+  assert.equal((await ok('delete_recipe_filter', { filter: 'rychlá večeře 2' }))['deleted'].filter_id, saved.filter_id);
+  assert.equal((await ok('list_recipe_filters'))['filters'].length, 1);
+  assert.equal((await call('delete_recipe_filter', { filter: 'rychlá večeře 2' })).isError, true);
+});
+
+test('saved filters: rename keeps the criteria, a replace needs some, names must be unambiguous, and an inherited direction is not kept', async () => {
+  const saved = (await ok('save_recipe_filter', { name: 'Bílkoviny', meal_types: ['Lunch'], kcal_max: 700, order_by: 'protein', order_direction: 'desc' }))['saved'];
+  const renamed = (await ok('save_recipe_filter', { filter_id: saved.filter_id, name: 'Bílkoviny 2' }))['saved'];
+  assert.equal(renamed.name, 'Bílkoviny 2');
+  assert.deepEqual(renamed.criteria, saved.criteria, 'a rename is only a rename');
+  assert.equal((await call('save_recipe_filter', { filter_id: saved.filter_id })).isError, undefined, 'no name and no criteria: nothing to do, but nothing lost');
+  assert.deepEqual((await ok('list_recipe_filters'))['filters'][0].criteria, saved.criteria);
+  await ok('search_recipes', { saved_filter: 'Bílkoviny 2', order_by: 'time' });
+  assert.equal(new URLSearchParams(site.calls.filter(c => c.startsWith('GET /recipe?')).at(-1)!.split('?')[1]).get('order'), 'time_minutes', 'quickest first, not slowest');
+  site.userFilters.push({ ...site.userFilters[0], id: 9, guid: '22222222-2222-4222-8222-222222222222' });
+  assert.equal((await call('delete_recipe_filter', { filter: 'Bílkoviny 2' })).isError, true, 'two filters of one name');
+  assert.equal((await ok('delete_recipe_filter', { filter: '22222222-2222-4222-8222-222222222222' }))['deleted'].filter_id, '22222222-2222-4222-8222-222222222222');
+  assert.equal((await call('search_recipes', { order_direction: 'desc' })).isError, true, 'a direction alone is no filter');
+  assert.equal((await call('save_recipe_filter', { name: 'X', time_max: 5 })).isError, true);
+  assert.equal((await call('save_recipe_filter', { name: 'X', kcal_min: 900 })).isError, true);
+  const text = JSON.stringify([await ok('list_recipe_filters'), saved]);
+  assert.ok(!/leak@example|Testovací 1|1990-01-01/.test(text), 'nothing of the profile leaks');
+});
+
+test('a saved filter the site\'s own form made keeps its foods when it is changed', async () => {
+  site.userFilters.push({ id: 1, guid: '11111111-1111-4111-8111-111111111111', name: 'S vejci', diet_types: 'Without restrictions', dietary_preference: 'All', dietary_goal: 'Weight maintain', meal_types: [], cooking_type: ['Warm', 'Cold'], difficulty: ['Easy', 'Medium', 'Difficult'], time_minutes: [10, 120], calorie_span: [50, 850], orderingVar: 'created_at', orderingDirection: '+', must_ingredients: [{ guid: EGG, name: 'Vejce' }], pantry_ingredients: [], exclude_ingredients: [], status: 'Approved', user: 'x' });
+  const listed = (await ok('list_recipe_filters'))['filters'][0];
+  assert.deepEqual(listed.criteria.must_ingredients, [EGG]);
+  assert.equal(listed.criteria.order_by, 'newest');
+  assert.equal(listed.criteria.order_direction, 'desc', 'the form shows "newest" the other way round');
+  await ok('save_recipe_filter', { filter_id: listed.filter_id, difficulty: ['Easy'] });
+  const patch = site.bodies.find(b => b.method === 'PATCH' && b.path.startsWith('/user_filter/'))!.body as Record<string, any>;
+  assert.deepEqual(patch['must_ingredients'], [{ guid: EGG, name: 'Vejce' }]);
+  assert.deepEqual(patch['difficulty'], ['Easy']);
+  assert.equal((await call('save_recipe_filter', { name: 'Nový', must_ingredients: [EGG] })).isError, true, 'foods are not part of the saved criteria');
+});
+
+test('list_modified_recipes lists the saved modifications with their original', async () => {
+  const res = await ok('list_modified_recipes');
+  assert.equal(res['total'], 1);
+  assert.equal(res['results'][0].name, 'Zapečenky Modifikace');
+  assert.equal(res['results'][0].original_recipe_slug, 'zapecenky-b163d832');
+  assert.equal(res['results'][0].nutrition_per_portion.kcal, 100);
+});
+
+test('reorder_my_meals puts the named saved meals first and refuses foreign ids', async () => {
+  const ids: string[] = [];
+  for (const name of ['A', 'B', 'C']) ids.push((await ok('create_my_meal', { name, meal_type: 'Lunch', items: [{ food_id: EGG, amount: 1, unit: 'piece' }] }))['created'].meal_id);
+  assert.deepEqual((await ok('list_my_meals'))['results'].map((m: { name: string }) => m.name), ['C', 'B', 'A']);
+  const res = await ok('reorder_my_meals', { meal_ids: [ids[0], ids[1]] });
+  assert.deepEqual(res['order'].map((o: { name: string }) => o.name), ['A', 'B', 'C'], 'the ones left out follow');
+  assert.deepEqual((await ok('list_my_meals'))['results'].map((m: { name: string }) => m.name), ['A', 'B', 'C']);
+  assert.equal((await call('reorder_my_meals', { meal_ids: [ids[0], '00000000-0000-4000-8000-000000000000'] })).isError, true, 'the site would ignore it silently');
+  assert.equal((await call('reorder_my_meals', { meal_ids: [ids[0], ids[0]] })).isError, true);
+  assert.equal((await call('reorder_my_meals', { meal_ids: ['nope'] })).isError, true);
+  assert.deepEqual((await ok('list_my_meals'))['results'].map((m: { name: string }) => m.name), ['A', 'B', 'C'], 'a refused call changes nothing');
 });
 
 test('recipe input schemas reject what the site would refuse', () => {

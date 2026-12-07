@@ -43,6 +43,7 @@ import {
   parseFoodEntry,
   parseGoals,
   parseMeal,
+  parseModifiedRecipe,
   parseRecipe,
   parseRecipeEntry,
   parseRecipeSummary,
@@ -51,6 +52,7 @@ import {
   parseWaterLog,
 } from './parse.js';
 import { kcalToKj, kjToKcal } from './nutrition.js';
+import { filterToQuery, filterToStored, isEmptyFilter, parseSavedFilter, type RecipeFilter, type SavedFilter } from './recipe-filter.js';
 import {
   type BodyInput,
   type BodyRecord,
@@ -61,6 +63,7 @@ import {
   type FoodUnit,
   type Goals,
   type MealType,
+  type ModifiedRecipe,
   type Recipe,
   type RecipeSummary,
   type SavedMeal,
@@ -71,6 +74,7 @@ import {
 
 export * from './util.js';
 export * from './types.js';
+export * from './recipe-filter.js';
 
 const BASE = 'https://nagram.cz/api';
 const UA = 'Mozilla/5.0 (compatible; nagram-mcp)';
@@ -634,11 +638,81 @@ export class NagramClient {
 
   // ================================================================= recipes
 
-  async searchRecipes(query: string, limit = 10): Promise<Page<RecipeSummary>> {
-    const normalised = normalizeText(query);
-    if (normalised === '') throw new NagramError('Give a recipe name to search for.');
-    const { results, count } = await this.list(`/recipe?search=${encodeURIComponent(normalised)}&limit=${limit}&status=Approved`);
+  /**
+   * The public catalogue: by name, by the site's filters (calories, time, diet, order, foods...), or both.
+   * `offset` pages through the matches.
+   */
+  async searchRecipes(query: string | undefined, limit = 10, opts: { offset?: number; filter?: RecipeFilter } = {}): Promise<Page<RecipeSummary>> {
+    const normalised = normalizeText(query ?? '');
+    const filter = opts.filter ?? {};
+    if (normalised === '' && isEmptyFilter(filter)) throw new NagramError('Give a recipe name to search for, or at least one filter.');
+    const q = filterToQuery(filter);
+    if (normalised !== '') q.set('search', normalised);
+    q.set('limit', String(limit));
+    if (opts.offset) q.set('offset', String(opts.offset));
+    q.set('status', 'Approved');
+    const { results, count } = await this.list(`/recipe?${q.toString()}`);
     return { items: results.map(parseRecipeSummary).filter((r): r is RecipeSummary => r !== null).slice(0, limit), total: count };
+  }
+
+  /** The user's saved filters ("Filtry"): named sets of the recipe search criteria. */
+  async listRecipeFilters(): Promise<SavedFilter[]> {
+    return (await this.rawRecipeFilters()).map(r => parseSavedFilter(r)).filter((f): f is SavedFilter => f !== null);
+  }
+
+  private async rawRecipeFilters(): Promise<Array<Record<string, unknown>>> {
+    // Only the filters are read out of the profile; the rest of it (address, birth date...) never leaves this method.
+    const { json } = await this.ok(`/user/${await this.me()}`);
+    return isRecord(json) && Array.isArray(json['filters']) ? json['filters'].filter(isRecord) : [];
+  }
+
+  /** A saved filter by id or exact name (case-insensitive). */
+  async getRecipeFilter(idOrName: string): Promise<SavedFilter> {
+    const key = idOrName.trim();
+    const all = await this.listRecipeFilters();
+    const byName = all.filter(f => f.name.toLowerCase() === key.toLowerCase());
+    if (byName.length > 1 && !all.some(f => f.filter_id === key)) throw new NagramError(`${byName.length} saved filters are named "${key}". Use the filter_id from list_recipe_filters.`);
+    const found = all.find(f => f.filter_id === key) ?? byName[0];
+    if (!found) throw new NagramError(`No saved filter "${key}". Get the ids and names from list_recipe_filters.`);
+    return found;
+  }
+
+  /**
+   * Saves a named filter, or with `filterId` replaces the criteria (and optionally the name) of one; foods the site's own
+   * form saved in it stay. The site keeps a filter as the state of its form, so ranges stay inside the form's sliders.
+   */
+  async saveRecipeFilter(input: { name?: string; criteria: RecipeFilter; filterId?: string }): Promise<SavedFilter> {
+    const me = await this.me();
+    const raw = await this.rawRecipeFilters();
+    const wanted = input.filterId?.trim();
+    const existingRaw = wanted ? raw.find(r => r['guid'] === wanted) : undefined;
+    if (wanted && !existingRaw) throw new NagramError(`No saved filter ${wanted}. Get the ids from list_recipe_filters.`);
+    const name = (input.name ?? (existingRaw ? String(existingRaw['name']) : '')).trim();
+    if (name === '') throw new NagramError('Give the filter a name.');
+    if (raw.some(r => r !== existingRaw && String(r['name']).toLowerCase() === name.toLowerCase())) throw new NagramError(`A filter named "${name}" exists already. Change it with its filter_id, or pick another name.`);
+    // Foods the site's own form saved stay as they are: this client cannot build their records.
+    // Only a name given for an existing filter: a rename, the criteria stay (foods are kept as they are below).
+    const existing = existingRaw && isEmptyFilter(input.criteria) ? parseSavedFilter(existingRaw)?.criteria : undefined;
+    const own: RecipeFilter = existing ? { ...existing, must_ingredients: undefined, pantry_ingredients: undefined, exclude_ingredients: undefined } : { ...input.criteria };
+    if (own.must_ingredients?.length || own.pantry_ingredients?.length || own.exclude_ingredients?.length) throw new NagramError('A saved filter cannot hold foods: use them in search_recipes directly.');
+    const body = filterToStored(name, own, me);
+    if (existingRaw) for (const k of ['must_ingredients', 'pantry_ingredients', 'exclude_ingredients']) body[k] = existingRaw[k] ?? [];
+    const reply = await this.ok(existingRaw ? `/user_filter/${String(existingRaw['guid'])}` : '/user_filter', { method: existingRaw ? 'PATCH' : 'POST', body });
+    const saved = parseSavedFilter(reply.json);
+    if (!saved) throw new NagramError('The site saved the filter but sent no usable answer; check it with list_recipe_filters.');
+    return saved;
+  }
+
+  async deleteRecipeFilter(idOrName: string): Promise<SavedFilter> {
+    const found = await this.getRecipeFilter(idOrName);
+    await this.ok(`/user_filter/${found.filter_id}`, { method: 'DELETE' });
+    return found;
+  }
+
+  /** The recipes the user saved a modification of ("Modifikované recepty"), newest first. */
+  async listModifiedRecipes(limit: number, offset: number): Promise<Page<ModifiedRecipe>> {
+    const { results, count } = await this.list(`/recipe_modified?limit=${limit}&offset=${offset}`);
+    return { items: results.map(parseModifiedRecipe).filter((r): r is ModifiedRecipe => r !== null), total: count };
   }
 
   async listFavoriteRecipes(limit: number, offset: number): Promise<Page<RecipeSummary>> {
@@ -1261,6 +1335,30 @@ export class NagramClient {
       if (offset + 50 >= page.total) break;
     }
     throw new NagramError(`${mealId} is not one of your saved meals. Get ids from list_my_meals.`);
+  }
+
+  /**
+   * Puts the saved meals in the given order (the first id first); saved meals left out follow in their present order.
+   * Only ids of the user's own saved meals are accepted: the site would silently ignore any other.
+   */
+  async reorderSavedMeals(mealIds: string[]): Promise<SavedMeal[]> {
+    for (const id of mealIds) assertUuid(id, 'meal_id');
+    if (new Set(mealIds).size !== mealIds.length) throw new NagramError('A meal_id is listed twice.');
+    const all: SavedMeal[] = [];
+    let total = 0;
+    for (let offset = 0; offset < 1000; offset += 50) {
+      const page = await this.listSavedMeals(50, offset);
+      all.push(...page.items);
+      total = page.total;
+      if (offset + 50 >= page.total) break;
+    }
+    // Ordering only part of the list would leave the rest interleaved with stale positions.
+    if (all.length !== total) throw new NagramError(`Could only read ${all.length} of your ${total} saved meals, so the order is not changed.`);
+    const unknown = mealIds.filter(id => !all.some(m => m.meal_id === id));
+    if (unknown.length) throw new NagramError(`Not saved meals of yours: ${unknown.join(', ')}. Get ids from list_my_meals.`);
+    const ordered = [...mealIds.map(id => all.find(m => m.meal_id === id) as SavedMeal), ...all.filter(m => !mealIds.includes(m.meal_id))];
+    await this.ok('/meal/set_meal_orders', { method: 'POST', body: ordered.map((m, order) => ({ guid: m.meal_id, order })) });
+    return ordered;
   }
 
   // ---------------------------------------------------------------- water

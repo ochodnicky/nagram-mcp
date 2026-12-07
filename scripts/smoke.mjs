@@ -65,6 +65,20 @@ const recipe = await client.getRecipe(rs.items[0].slug);
 ok('recipe detail has ingredients and steps', recipe.ingredients.length > 0 && recipe.steps.length > 0, `${recipe.ingredients.length} ingredients, ${recipe.steps.length} steps`);
 ok('recipe by id', (await client.getRecipe(recipe.recipe_id)).slug === recipe.slug);
 ok('favourite recipes', (await client.listFavoriteRecipes(5, 0)).total >= 0);
+const filtered = await client.searchRecipes(undefined, 8, { filter: { meal_types: ['Dinner'], kcal_max: 400, time_max: 30, order_by: 'protein', order_direction: 'desc' } });
+ok('filter-only search: nothing above 400 kcal / 30 min, richest in protein first', filtered.items.length > 1 && filtered.items.every(r => r.per_portion.kcal <= 400 && (r.time_minutes ?? 0) <= 30 && r.meal_types.includes('Dinner')) && filtered.items.every((r, i, a) => i === 0 || r.per_portion.protein <= a[i - 1].per_portion.protein), `${filtered.total} match, top ${filtered.items[0]?.name} ${filtered.items[0]?.per_portion.protein} g`);
+const veg = await client.searchRecipes(undefined, 5, { filter: { dietary_preference: 'Vegan', difficulty: ['Easy'] } });
+ok('vegan, easy', veg.items.length > 0 && veg.items.every(r => r.difficulty === 'Easy'), `${veg.total} match`);
+const newest = await client.searchRecipes(undefined, 5, { filter: { order_by: 'newest' } });
+const oldest = await client.searchRecipes(undefined, 5, { filter: { order_by: 'newest', order_direction: 'asc' } });
+ok('newest and oldest differ', newest.items[0]?.recipe_id !== oldest.items[0]?.recipe_id);
+const withEgg = await client.searchRecipes(undefined, 3, { filter: { must_ingredients: ['e3664726-0a08-417f-975a-ccfb8fe7b505'] } });
+const withoutEgg = await client.searchRecipes(undefined, 3, { filter: { exclude_ingredients: ['e3664726-0a08-417f-975a-ccfb8fe7b505'] } });
+ok('foods narrow the catalogue', withEgg.total > 0 && withEgg.total < withoutEgg.total, `${withEgg.total} with, ${withoutEgg.total} without`);
+const filtersBefore = await client.listRecipeFilters();
+ok('saved filters', filtersBefore.every(f => f.filter_id && f.name), `${filtersBefore.length} saved`);
+const modified = await client.listModifiedRecipes(5, 0);
+ok('modified recipes', modified.total >= 0 && modified.items.every(r => r.original_slug), `${modified.total} modified`);
 
 section('Diary reading');
 const day = await client.getDay(today);
@@ -113,6 +127,7 @@ console.log(`test days: ${testDay} and ${testDay2}`);
 let ownFoodId = null;
 let ownName = '';
 let savedMealId = null;
+let filterId = null;
 let ownRecipeId = null;
 // Ctrl-C must not leave the test days behind: turn it into a normal exception path so `finally` runs.
 process.on('SIGINT', () => {
@@ -195,12 +210,29 @@ try {
     ok('saved meal created with both foods', sm.entries.length === 2 && sm.name === 'ZZ nagram-mcp smoke meal', `${sm.totals.kcal} kcal`);
     ok('it shows in the saved list', (await client.listSavedMeals(50, 0)).total === before + 1);
     ok('the scratch day is gone', !(await client.getDay('2099-12-31', { fresh: true })).exists);
+    const reordered = await client.reorderSavedMeals([savedMealId]);
+    ok('reordered to the front', reordered[0].meal_id === savedMealId && (await client.listSavedMeals(50, 0)).items[0]?.meal_id === savedMealId);
     const lg = await client.logSavedMeal({ mealId: savedMealId, date: testDay, mealType: 'Late_snack' });
     ok('it can be logged into a day', lg.entries.length === 2);
     const del = await client.deleteSavedMeal(savedMealId);
     savedMealId = null;
     ok('and deleted again, the logged lines stay', del.name === 'ZZ nagram-mcp smoke meal' && (await client.listSavedMeals(50, 0)).total === before && (await client.getDay(testDay)).meals.some(m => m.meal_type === 'Late_snack'));
   }
+
+  section('Saved recipe filters');
+  const fname = `ZZ nagram-mcp smoke filter ${Date.now()}`;
+  const sf = await client.saveRecipeFilter({ name: fname, criteria: { meal_types: ['Dinner'], time_max: 40, kcal_max: 500, order_by: 'protein', order_direction: 'desc' } });
+  filterId = sf.filter_id;
+  ok('saved filter reads back the same', sf.name === fname && sf.criteria.time_max === 40 && sf.criteria.kcal_max === 500 && sf.criteria.order_direction === 'desc' && sf.criteria.meal_types?.[0] === 'Dinner', JSON.stringify(sf.criteria));
+  ok('it is in the list', (await client.listRecipeFilters()).length === filtersBefore.length + 1);
+  const viaFilter = await client.getRecipeFilter(fname.toUpperCase());
+  const sres = await client.searchRecipes(undefined, 5, { filter: viaFilter.criteria });
+  ok('searching with it respects its limits', sres.items.length > 0 && sres.items.every(r => r.per_portion.kcal <= 500 && (r.time_minutes ?? 0) <= 40));
+  const nf = await client.saveRecipeFilter({ filterId, criteria: { dietary_preference: 'Vegetarian', order_by: 'newest' } });
+  ok('replaced: new criteria, old ones gone, name kept', nf.name === fname && nf.criteria.dietary_preference === 'Vegetarian' && nf.criteria.order_by === 'newest' && nf.criteria.order_direction === 'desc' && nf.criteria.kcal_max === undefined);
+  await client.deleteRecipeFilter(filterId);
+  filterId = null;
+  ok('deleted again', (await client.listRecipeFilters()).length === filtersBefore.length);
 
   section('Own recipes');
   // Catalogue foods only: a food that was ever used in a recipe can no longer be deleted by the site, so an own test food must not be.
@@ -261,6 +293,13 @@ try {
       await client.deleteRecipe(ownRecipeId);
     } catch (e) {
       ok('delete test recipe', false, String(e.message));
+    }
+  }
+  if (filterId) {
+    try {
+      await client.deleteRecipeFilter(filterId);
+    } catch (e) {
+      ok('delete test filter', false, String(e.message));
     }
   }
   if (savedMealId) {

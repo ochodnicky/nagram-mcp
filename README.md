@@ -93,7 +93,10 @@ Nástroje, které **mění jídelníček**, jsou označené ✏️. Agent je má
 |---|---|
 | `get_goals` | Cíle dne, výchozí cíle pro nové dny, typ cíle, úroveň aktivity, tarif. Osobní údaje (e-mail, adresa, datum narození) se nikdy nevrací. |
 | `update_goals` ✏️ | Změní cíle tak, jak to dělá formulář aplikace: pro jeden den nebo od něj dál, a — je-li to dnešek — i výchozí cíle účtu. kcal a kJ drží v souladu; mění se jen zadané hodnoty; výsledek ukáže před a po. |
-| `search_recipes` / `get_recipe` | Hledání ve veřejném katalogu receptů (živiny **na porci**, čas, obtížnost); jeden recept se surovinami a postupem. |
+| `search_recipes` / `get_recipe` | Hledání ve veřejném katalogu receptů (živiny **na porci**, čas, obtížnost) podle názvu a/nebo filtrů webu (jídlo, dieta, vegan/vegetarián, kalorie, čas, obtížnost, za tepla/za studena, řazení podle bílkovin/kalorií/…, suroviny, které mají nebo nemají být); jeden recept se surovinami a postupem. |
+| `list_recipe_filters` / `save_recipe_filter` ✏️ / `delete_recipe_filter` ✏️ | Filtry receptů uložené na webu („Filtry“): výpis, uložení nového nebo nahrazení stávajícího, smazání. `search_recipes` umí použít uložený filtr podle názvu. |
+| `list_modified_recipes` | Katalogové recepty, ke kterým jste si uložili vlastní úpravu („Modifikované recepty“), i s originálem. Jen čtení. |
+| `reorder_my_meals` ✏️ | Změní pořadí uložených jídel („moje jídla“). |
 | `list_favorite_recipes` / `set_favorite_recipe` ✏️ | Oblíbené recepty. |
 | `list_my_recipes` | Recepty, které jste sami vytvořili („Mnou vytvořené“), od nejnovějších. |
 | `create_my_recipe` ✏️ | Vytvoří vlastní recept („Vytvořit recept“): název, porce, čas, suroviny (potraviny s množstvím na **celý** recept v jednotce dané potraviny) a kroky postupu; volitelně obtížnost, za tepla/za studena, jídla a odpočinek. Použitelný hned přes `log_recipe`; vidí ho jen váš účet (stav Pending). |
