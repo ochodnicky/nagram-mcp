@@ -29,7 +29,7 @@ The architecture and the security model are taken from [kt-mcp](https://github.c
 
 ## What you can do with it
 
-- **Log by talking.** "I had two eggs and a slice of bread for breakfast." The agent searches, reads each food's unit (g, ml or piece) and default portion, and logs it under the right meal.
+- **Log by talking.** "I had two eggs and a slice of bread for breakfast." The agent searches, reads each food's unit (g, ml or piece), default portion and named servings (slices, pieces, scoops), and logs it under the right meal.
 - **Log your favourites.** "Add my usual oatmeal for breakfast." `list_my_foods` finds it among favourites or what you logged recently, with the quantity you used last time.
 - **Dishes the database lacks.** "A schnitzel with potatoes in a restaurant, about 900 kcal and 40 g of protein." The agent creates an own food and logs it; the same dish is reused next time.
 - **Log recipes.** NaGram has thousands of recipes. "Find a dinner under 500 kcal per portion with at least 35 g of protein" → `search_recipes`, then `log_recipe` with the portions you ate.
@@ -49,17 +49,17 @@ Tools that **change the diary** are marked ✏️. The agent should call them on
 
 | Tool | Purpose |
 |---|---|
-| `search_food` | Find foods by Czech name (accents and case ignored) or 13-digit EAN barcode. Each hit says what it is measured in (`g`, `ml` or `piece`), what its nutrition refers to (100 g, 100 ml or 1 piece) and its default portion with that portion's nutrition. Returns the `food_id` the other tools need. |
+| `search_food` | Find foods by Czech name (accents and case ignored) or 13-digit EAN barcode. Each hit says what it is measured in (`g`, `ml` or `piece`), what its nutrition refers to (100 g, 100 ml or 1 piece) and its default portion with that portion's nutrition, and the named servings the site lists (`slice`, `piece`, `scoop`, `glass`, `portion`...) with the size of one. Returns the `food_id` the other tools need. |
 | `get_food` | One food by `food_id`. |
 | `find_food_by_barcode` | A packaged product by EAN. |
 | `list_my_foods` | Favourites (`source: "favorites"`, default), what you logged most recently with the quantity you used last time (`"recent"`), or foods you created (`"own"`); optionally filtered by name. |
 | `set_favorite_food` ✏️ | Mark / unmark a favourite. |
 | `create_own_food` ✏️ | Add a food the database lacks, with nutrition per 100 g / 100 ml / 1 piece. It is stored on the site for your account only (status "Pending"); an identical one is reused, not duplicated. |
-| `log_food` ✏️ | Write an eating record: `amount` with `unit` exactly as the food is measured (`3` + `piece` for eggs), or `portions` of its default portion. A unit that does not match the food is **refused** instead of logged wrongly. Creates the meal slot when the day has none; a drink also gets its water log, like in the app. |
+| `log_food` ✏️ | Write an eating record: `amount` with `unit` exactly as the food is measured (`3` + `piece` for eggs), `serving` with `count` (`slice` + `2`), or `portions` of its default portion. The diary stores only the resulting g, ml or pieces. A unit that does not match the food is **refused** instead of logged wrongly. Creates the meal slot when the day has none; a drink also gets its water log, like in the app. |
 | `log_custom_food` ✏️ | `create_own_food` and `log_food` in one step, for a restaurant dish or a value off a label. |
 | `log_recipe` ✏️ | Log a catalogue or own recipe as portions or as **grams** of the finished dish (`grams`, not both). The site only knows portions, so grams are converted with the weight of one portion of the cooked dish and the whole grams stay on the line as its label. |
 | `list_my_meals` / `log_my_meal` ✏️ | Your saved meals ("moje jídla") with totals; write one into a day as a new meal block. |
-| `create_my_meal` ✏️ | Create a saved meal from foods and amounts (the closest thing to your own recipe); the free-text `description` can hold the preparation steps. Built on a throw-away scratch day that is removed again; nothing is logged in the diary. |
+| `create_my_meal` ✏️ | Create a saved meal from foods and amounts (the closest thing to your own recipe); the free-text `description` can hold the preparation steps. Built on a throw-away scratch day that is removed again; nothing is logged in the diary. A food can also be given as `serving` + `count`. |
 | `save_meal_from_diary` ✏️ | Save a meal that is already in the diary under a name. |
 | `delete_my_meal` ✏️ | Delete a saved meal (only saved meals are accepted, never a meal of a day). |
 
@@ -78,7 +78,7 @@ Tools that **change the diary** are marked ✏️. The agent should call them on
 
 | Tool | Purpose |
 |---|---|
-| `update_diary_entry` ✏️ | Change the quantity of one line (and keep a drink's water log in step; for a recipe in portions or `grams`) and/or move it to another meal of the same day. |
+| `update_diary_entry` ✏️ | Change the quantity of one line (and keep a drink's water log in step; for a recipe in portions or `grams`) and/or move it to another meal of the same day. A food line also takes `serving` + `count`. |
 | `delete_diary_entry` ✏️ | Delete one line with its water log; the meal goes when it was the last line. Re-reads the day to confirm. |
 | `copy_meal` ✏️ | Copy a meal to another day or slot, as an extra block — or, with `replace`, over the target day's meal of that slot. Not idempotent. |
 | `copy_day` ✏️ | Copy a whole day. The site **replaces the meals** of the target day (its note and plain water logs stay), so a target with entries is refused unless `replace: true`. |
@@ -99,7 +99,7 @@ Tools that **change the diary** are marked ✏️. The agent should call them on
 | `reorder_my_meals` ✏️ | Set the order of the saved meals ("moje jídla"). |
 | `list_favorite_recipes` / `set_favorite_recipe` ✏️ | Favourite recipes. |
 | `list_my_recipes` | The recipes you created yourself ("Mnou vytvořené"), newest first, with the weight of the finished dish and nutrition per 100 g. |
-| `create_my_recipe` ✏️ | Create your own recipe ("Vytvořit recept"): name, portions, time, ingredients (foods with the quantity for the **whole** recipe, in each food's own unit) and cooking steps; optionally `finished_weight_g` (the weight of the whole cooked dish on the scale), difficulty, warm/cold, meals, resting time. Usable at once with `log_recipe`; visible to your account only (status Pending). |
+| `create_my_recipe` ✏️ | Create your own recipe ("Vytvořit recept"): name, portions, time, ingredients (foods with the quantity for the **whole** recipe, in each food's own unit) and cooking steps; optionally `finished_weight_g` (the weight of the whole cooked dish on the scale), difficulty, warm/cold, meals, resting time. Usable at once with `log_recipe`; visible to your account only (status Pending). An ingredient can also be given as `serving` + `count`. |
 | `update_my_recipe` ✏️ / `delete_my_recipe` ✏️ | Change or delete a recipe of your own (catalogue recipes are refused). Ingredients and portions are changed together. A recipe that is already in the diary is saved as a new recipe (new `recipe_id` and `slug`) when changed. Lines already logged from a deleted recipe stay in the diary. |
 
 Activities (from a watch or phone) are shown by `get_day`; the site's web app has no way to add them, so there is no tool for it.

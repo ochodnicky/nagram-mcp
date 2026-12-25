@@ -17,6 +17,8 @@ import {
   type Recipe,
   type RecipeSummary,
   type SavedMeal,
+  type Serving,
+  SERVING_NAMES,
   type ModifiedRecipe,
   type StatsDay,
   type WaterLog,
@@ -66,6 +68,20 @@ function recipeNutrients(raw: Raw): Nutrients {
 /** Only float noise is removed (3 decimals): a salt value of 0.04 g must not become 0, or sums and rankings would understate it. */
 const rounded = (n: Nutrients): Nutrients => scaleNutrients(n, 1, 3);
 
+/** `serving_options` of a food. Its `grams` is in the food's own unit: grams, millilitres or pieces. */
+function parseServings(value: unknown): Serving[] {
+  const order = Object.keys(SERVING_NAMES);
+  const rank = (kind: string) => (order.includes(kind) ? order.indexOf(kind) : order.length);
+  const out: Serving[] = [];
+  for (const o of rawList(value)) {
+    const serving = str(o['kind']);
+    const amount = positive(num(o['grams']));
+    if (!serving || amount === null || out.some(s => s.serving === serving)) continue;
+    out.push({ serving, name: SERVING_NAMES[serving] ?? serving, amount, estimate: o['confidence'] === 'low' });
+  }
+  return out.sort((a, b) => rank(a.serving) - rank(b.serving));
+}
+
 export function parseFood(raw: Raw): Food | null {
   const id = str(raw['guid']);
   const name = str(raw['name']);
@@ -83,6 +99,7 @@ export function parseFood(raw: Raw): Food | null {
     portion_size: portion,
     package_size: num(raw['package_size']),
     per_portion: portion !== null && portion > 0 && perAmount > 0 ? scaleNutrients(lineNutrients(raw), portion / perAmount, 2) : null,
+    servings: parseServings(raw['serving_options']),
     is_own: raw['is_own'] === true,
     status: str(raw['status']) ?? 'Approved',
     approximate: raw['macro_specification'] === 'approximate_values',

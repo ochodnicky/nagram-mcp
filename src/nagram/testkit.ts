@@ -21,6 +21,8 @@ export const RECIPE = uuid(4);
 export const CAN = uuid(5);
 /** A catalogue recipe with a finished weight (150 g a portion). */
 export const RECIPE_GRAMS = uuid(6);
+/** A sliced cheese with named servings (`serving_options`). */
+export const CHEESE = uuid(7);
 /** Food category the fake site gives a cooking factor of 0.8. */
 export const MEAT_CATEGORY = uuid(60);
 
@@ -38,6 +40,17 @@ const FOODS: Record<string, Record<string, unknown>> = {
   [SKYR]: { guid: SKYR, name: 'Testovací skyr', calories: '60.0', weight_units: 'Gram', amount: '100.0', status: 'Approved', package_size: 140, portion_size: '140.0', macro_specification: null, protein: '11.0', carbohydrates: '4.0', fat: '0.2', fiber: null, sugars: null, saturated_fats: '0.1', salt: '0.1', sub_food_category: uuid(51), is_own: false },
   [CAN]: { guid: CAN, name: 'Testovací limonáda v plechovce', calories: '40.0', weight_units: 'Piece', amount: '1.0', status: 'Approved', package_size: null, portion_size: '1.0', macro_specification: null, protein: '0.0', carbohydrates: '10.0', fat: '0.0', fiber: '0.0', sugars: '10.0', saturated_fats: '0.0', salt: '0.04', sub_food_category: DRINK_CATEGORY, is_own: false },
   [BEER]: { guid: BEER, name: 'Testovací pivo', calories: '42.0', weight_units: 'Milliliter', amount: '100.0', status: 'Approved', package_size: 500, portion_size: '500.0', macro_specification: null, protein: '0.5', carbohydrates: '3.0', fat: '0.0', fiber: '0.0', sugars: '0.5', saturated_fats: '0.0', salt: '0.0', sub_food_category: DRINK_CATEGORY, is_own: false },
+};
+
+FOODS[CHEESE] = {
+  guid: CHEESE, name: 'Testovací eidam', calories: '263.0', weight_units: 'Gram', amount: '100.0', status: 'Approved', package_size: 100, portion_size: '30.0', macro_specification: null, protein: '29.0', carbohydrates: '1.0', fat: '16.0', fiber: '0.0', sugars: '0.5', saturated_fats: '10.0', salt: '1.5', sub_food_category: uuid(52), is_own: false,
+  // Unsorted, one without a confidence and one unusable, as the site's data can be.
+  serving_options: [
+    { kind: 'portion', grams: 40.0, source: 'admin', confidence: 'high' },
+    { kind: 'piece', grams: 0, source: 'rule', confidence: 'high' },
+    { kind: 'slice_small', grams: 12.5, source: 'knowledge' },
+    { kind: 'slice', grams: 20.0, source: 'web', confidence: 'low' },
+  ],
 };
 
 const RECIPES: Record<string, Record<string, unknown>> = {
