@@ -29,6 +29,7 @@ import {
   shiftDate,
   todayPrague,
   withCallContext,
+  SERVING_NAMES,
 } from '../nagram/client.js';
 import { entriesToCsv } from '../nagram/export.js';
 import {
@@ -142,6 +143,10 @@ function redact(args: unknown): unknown {
   return Object.fromEntries(Object.entries(args).map(([k, v]) => [k, PRIVATE_KEYS.includes(k) ? '[not logged]' : v]));
 }
 
+const servingInput = () =>
+  z.string().min(1).optional().describe(`A named serving from the food's "servings" (${Object.keys(SERVING_NAMES).join(', ')}), instead of amount or portions.`);
+const countInput = () => z.number().positive().optional().describe('How many of that serving (2 = two slices). Defaults to 1. Only with serving.');
+
 // ----------------------------------------------------------------- output shapes
 
 const NO_ID_HINT = 'Ids come from search_food, list_my_foods or get_day.';
@@ -155,6 +160,7 @@ function foodOut(f: Food) {
     nutrition: f.nutrients,
     default_portion: f.portion_size === null ? null : { amount: f.portion_size, unit: f.unit, nutrition: f.per_portion },
     package_size: f.package_size,
+    servings: f.servings.length ? f.servings.map(s => ({ serving: s.serving, name: s.name, amount: s.amount, unit: f.unit, estimate: s.estimate || undefined })) : undefined,
     is_own: f.is_own || undefined,
     approximate: f.approximate || undefined,
     last_logged_amount: f.last_amount ?? undefined,
@@ -287,7 +293,8 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
         'Find foods in the NaGram database by name or barcode. Call this first whenever the user mentions eating something, to get the food_id the other tools need. ' +
         'The database is Czech, so prefer Czech terms ("vejce" rather than "egg"); accents and case do not matter. A 13-digit EAN barcode resolves to the exact product. ' +
         'Each hit says what it is measured in (unit: g, ml or piece), what its nutrition refers to (100 g, 100 ml or 1 piece) and its default portion with the nutrition of that portion — ' +
-        'so for "3 eggs" (unit piece) log amount 3, and for "a slice of bread" use the default portion.',
+        'so for "3 eggs" (unit piece) log amount 3. ' +
+        'Many foods also list servings (slice, piece, scoop, glass, tablespoon...) with the size of one in the food\'s unit: for "two slices of bread" log serving "slice" with count 2.',
       inputSchema: z.object({
         query: z.string().min(1).describe('Food name (Czech works best) or a 13-digit EAN barcode.'),
         limit: z.number().int().min(1).max(30).optional().describe('Maximum results. Defaults to 10.'),
@@ -404,7 +411,8 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
       title: 'Log a food',
       description:
         'Write one eating record into the diary. Call search_food (or list_my_foods) first for the food_id. ' +
-        'Quantity: give amount together with unit exactly as the food is measured (g, ml or piece — "3 eggs" is amount 3, unit piece), or portions of the food\'s default portion ("2 slices"). ' +
+        'Quantity: give amount together with unit exactly as the food is measured (g, ml or piece — "3 eggs" is amount 3, unit piece), or serving with count for a named serving the food lists ("2 slices" is serving slice, count 2), or portions of its default portion. ' +
+        'The diary keeps only the resulting quantity in g, ml or piece. ' +
         'A unit that does not match the food is refused instead of logged wrongly. The meal slot is created when the day has none yet. ' +
         'Drinks also get a water log, as in the app. Confirm with the user first if the food, quantity or meal is ambiguous.',
       inputSchema: z.object({
@@ -413,12 +421,14 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
         amount: z.number().positive().optional().describe('Quantity in the food\'s own unit. Give it together with unit.'),
         unit: z.enum(['g', 'ml', 'piece']).optional().describe('The unit of amount; must match the food\'s unit.'),
         portions: z.number().positive().optional().describe('Number of default portions, instead of amount.'),
+        serving: servingInput(),
+        count: countInput(),
         date: isoDate().optional().describe(dateDescription),
       }),
       annotations: ADD,
     },
-    guard('log_food', async ({ food_id, meal_type, amount, unit, portions, date }) => {
-      const r = await nagram.logFood({ foodId: food_id, mealType: meal_type, amount, unit, portions, date: day(date) });
+    guard('log_food', async ({ food_id, meal_type, amount, unit, portions, serving, count, date }) => {
+      const r = await nagram.logFood({ foodId: food_id, mealType: meal_type, amount, unit, portions, serving, count, date: day(date) });
       return json({ logged: entryOut(r.entry), date: r.date, meal_type: r.meal_type, meal_id: r.meal_id, created_meal: r.created_meal || undefined, warnings: r.warnings.length ? r.warnings : undefined });
     }),
   );
@@ -518,7 +528,7 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
       title: 'Create a saved meal (own recipe)',
       description:
         'Create a saved meal ("moje jídla") from a list of foods — the closest thing to the user\'s own recipe: it keeps the foods with their amounts, the totals, and a free-text description (put the preparation steps there). ' +
-        'It has no preparation method of its own beyond the free text; for a full recipe with steps use create_my_recipe. Later it is logged in one go with log_my_meal. Every food needs a food_id (search_food / list_my_foods; create_own_food for what the database lacks) and a quantity, exactly like log_food: amount with unit as the food is measured, or portions. ' +
+        'It has no preparation method of its own beyond the free text; for a full recipe with steps use create_my_recipe. Later it is logged in one go with log_my_meal. Every food needs a food_id (search_food / list_my_foods; create_own_food for what the database lacks) and a quantity, exactly like log_food: amount with unit as the food is measured, portions, or serving with count. ' +
         'Everything is checked before anything is written. Nothing is logged in the diary. Creating the same name twice makes two saved meals; remove one with delete_my_meal.',
       inputSchema: z.object({
         name: z.string().min(1).max(120).describe('Name of the meal / recipe.'),
@@ -530,6 +540,8 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
               amount: z.number().positive().optional().describe('Quantity in the food\'s own unit. Give it together with unit.'),
               unit: z.enum(['g', 'ml', 'piece']).optional().describe('Must match the food\'s unit.'),
               portions: z.number().positive().optional().describe('Number of default portions, instead of amount.'),
+              serving: servingInput(),
+              count: countInput(),
             }),
           )
           .min(1)
@@ -543,7 +555,7 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
         name,
         description,
         mealType: meal_type,
-        items: items.map(i => ({ foodId: i.food_id, amount: i.amount, unit: i.unit, portions: i.portions })),
+        items: items.map(i => ({ foodId: i.food_id, amount: i.amount, unit: i.unit, portions: i.portions, serving: i.serving, count: i.count })),
       });
       return json({ created: savedMealOut(saved) });
     }),
@@ -598,11 +610,16 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
     }),
   );
 
-  const recipeIngredientSchema = z.object({
-    food_id: z.string().min(1),
-    amount: z.number().positive().describe('Quantity for the WHOLE recipe, in the food\'s own unit (give unit too).'),
-    unit: z.enum(['g', 'ml', 'piece']).describe('Must match the food\'s unit (search_food says which).'),
-  });
+  // Strict: a "portions" here would otherwise be dropped silently and a different quantity saved.
+  const recipeIngredientSchema = z
+    .strictObject({
+      food_id: z.string().min(1),
+      amount: z.number().positive().optional().describe('Quantity for the WHOLE recipe, in the food\'s own unit (give unit too). Give this or serving.'),
+      unit: z.enum(['g', 'ml', 'piece']).optional().describe('Must match the food\'s unit (search_food says which).'),
+      serving: servingInput(),
+      count: countInput(),
+    })
+    .refine(i => i.serving !== undefined || (i.amount !== undefined && i.unit !== undefined), 'Give amount together with unit, or serving (with count).');
   const recipeOptions = {
     difficulty: z.enum(['Easy', 'Medium', 'Difficult']).optional(),
     cooking_type: z.enum(['Warm', 'Cold']).optional().describe('Warm = za tepla, Cold = za studena.'),
@@ -672,7 +689,7 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
         name,
         portions,
         timeMinutes: time_minutes,
-        ingredients: ingredients.map(i => ({ foodId: i.food_id, amount: i.amount, unit: i.unit })),
+        ingredients: ingredients.map(i => ({ foodId: i.food_id, amount: i.amount, unit: i.unit, serving: i.serving, count: i.count })),
         steps,
         finishedWeightGrams: finished_weight_g,
         ...recipeOpts(opts),
@@ -706,7 +723,7 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
         name,
         timeMinutes: time_minutes,
         portions,
-        ingredients: ingredients?.map(i => ({ foodId: i.food_id, amount: i.amount, unit: i.unit })),
+        ingredients: ingredients?.map(i => ({ foodId: i.food_id, amount: i.amount, unit: i.unit, serving: i.serving, count: i.count })),
         steps,
         finishedWeightGrams: finished_weight_g,
         ...recipeOpts(opts),
@@ -859,7 +876,7 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
     {
       title: 'Change or move a diary entry',
       description:
-        'Change the quantity of one logged line (amount with its unit, or portions) and/or move it to another meal of the same day (meal_type). The entry_id comes from get_day. ' +
+        'Change the quantity of one logged line (amount with its unit, portions, or serving with count) and/or move it to another meal of the same day (meal_type). The entry_id comes from get_day. ' +
         'A drink\'s water log follows the new quantity. For a recipe line the quantity is the number of portions (portions, or amount), or grams of the finished dish (grams); a line written in grams stays in grams.',
       inputSchema: z.object({
         entry_id: z.string().min(1),
@@ -867,13 +884,15 @@ export function registerTools(server: McpServer, nagram: NagramClient): void {
         amount: z.number().positive().optional().describe('New quantity in the food\'s unit (give unit too), or portions for a recipe line.'),
         unit: z.enum(['g', 'ml', 'piece']).optional(),
         portions: z.number().positive().optional().describe('New number of default portions.'),
+        serving: servingInput(),
+        count: countInput(),
         grams: z.number().positive().max(50000).optional().describe('Recipe lines: the new quantity as grams of the finished dish (converted to portions like log_recipe does). For a food line use amount with unit "g".'),
         meal_type: mealType().optional().describe('Move the line to this meal of the same day.'),
       }),
       annotations: OVERWRITE,
     },
-    guard('update_diary_entry', async ({ entry_id, date, amount, unit, portions, grams, meal_type }) => {
-      const r = await nagram.updateEntry({ date: day(date), entryId: entry_id, amount, unit, portions, grams, mealType: meal_type });
+    guard('update_diary_entry', async ({ entry_id, date, amount, unit, portions, serving, count, grams, meal_type }) => {
+      const r = await nagram.updateEntry({ date: day(date), entryId: entry_id, amount, unit, portions, serving, count, grams, mealType: meal_type });
       return json({ updated: entryOut(r.entry), moved_to: r.moved_to ?? undefined, warnings: r.warnings.length ? r.warnings : undefined });
     }),
   );

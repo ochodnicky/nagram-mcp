@@ -4,7 +4,7 @@ import { strict as assert } from 'node:assert';
 import { afterEach, beforeEach, test } from 'node:test';
 import { NagramAuthError, NagramError, NagramThrottledError, describeError, todayPrague, shiftDate } from './client.js';
 import { NagramTimeoutError, withCallContext } from './client.js';
-import { BEER, CAN, EGG, FakeSite, RECIPE, RECIPE_GRAMS, SKYR, fakeJwt } from './testkit.js';
+import { BEER, CAN, EGG, FakeSite, RECIPE, RECIPE_GRAMS, SKYR, fakeJwt, CHEESE } from './testkit.js';
 
 let site: FakeSite;
 beforeEach(() => {
@@ -194,6 +194,54 @@ test('a unit that does not match the food is refused and nothing is written', as
   await assert.rejects(() => c.logFood({ foodId: EGG, date: FUTURE, mealType: 'Lunch' }), /either amount/);
   await assert.rejects(() => c.logFood({ foodId: EGG, amount: 1, portions: 1, unit: 'piece', date: FUTURE, mealType: 'Lunch' }), /either amount/);
   assert.ok(!site.calls.some(x => x.startsWith('POST /meal')), 'no meal was created');
+});
+
+test('servings are read in the app order, in the food unit, and a low confidence is marked as an estimate', async () => {
+  const c = site.client();
+  const cheese = await c.getFood(CHEESE);
+  assert.deepEqual(cheese.servings, [
+    { serving: 'slice', name: 'Plátek', amount: 20, estimate: true },
+    { serving: 'slice_small', name: 'Tenký plátek', amount: 12.5, estimate: false },
+    { serving: 'portion', name: 'Porce', amount: 40, estimate: false },
+  ]);
+  assert.deepEqual((await c.getFood(SKYR)).servings, [], 'a food without serving_options has none');
+});
+
+test('serving and count become the plain quantity, for logging and for changing a line', async () => {
+  const c = site.client();
+  const r = await c.logFood({ foodId: CHEESE, serving: 'slice_small', count: 3, date: FUTURE, mealType: 'Lunch' });
+  assert.equal(r.entry.amount, 37.5);
+  assert.deepEqual(r.warnings, []);
+  assert.deepEqual(site.bodies.find(b => b.path === '/meal_ingredient')!.body, { meal: r.meal_id, ingredient: CHEESE, amount: 37.5 }, 'the site only gets the quantity');
+  const u = await c.updateEntry({ date: FUTURE, entryId: r.entry.entry_id, serving: 'slice' });
+  assert.equal(u.entry.amount, 20, 'count defaults to 1');
+  assert.match(u.warnings.join(), /estimate/);
+});
+
+test('a serving the food lacks, or one mixed with another quantity, is refused and nothing is written', async () => {
+  const c = site.client();
+  const at = { date: FUTURE, mealType: 'Lunch' } as const;
+  await assert.rejects(() => c.logFood({ foodId: CHEESE, serving: 'scoop', ...at }), /no serving "scoop".*slice \(Plátek, 20 g\)/);
+  await assert.rejects(() => c.logFood({ foodId: SKYR, serving: 'slice', ...at }), /knows no servings/);
+  await assert.rejects(() => c.logFood({ foodId: CHEESE, serving: 'slice', amount: 20, unit: 'g', ...at }), /either amount/);
+  await assert.rejects(() => c.logFood({ foodId: CHEESE, serving: 'slice', portions: 1, ...at }), /either amount/);
+  await assert.rejects(() => c.logFood({ foodId: CHEESE, portions: 1, count: 2, ...at }), /count goes with serving/);
+  assert.ok(!site.calls.some(x => x.startsWith('POST /meal')), 'no meal was created');
+});
+
+test('servings work in saved meals and own recipes, and a recipe line of the diary refuses them', async () => {
+  const c = site.client();
+  const meal = await c.createSavedMeal({ name: 'Eidam', mealType: 'Snack', items: [{ foodId: CHEESE, serving: 'slice', count: 2 }] });
+  assert.equal(meal.entries[0]!.amount, 40);
+  const recipe = await c.createRecipe({ name: 'Chlebíček', portions: 1, timeMinutes: 5, ingredients: [{ foodId: CHEESE, serving: 'portion', count: 2 }], steps: ['Polož.'] });
+  assert.equal(recipe.ingredients[0]!.amount, 80);
+  const writes = () => site.calls.filter(x => !x.startsWith('GET ') && !x.endsWith('/login')).length;
+  const line = await c.logRecipe({ recipe: 'testovaci-kure', portions: 1, date: FUTURE, mealType: 'Lunch' });
+  const before = writes();
+  await assert.rejects(() => c.updateEntry({ date: FUTURE, entryId: line.entry.entry_id, serving: 'slice', mealType: 'Dinner' }), /for food lines/);
+  await assert.rejects(() => c.createSavedMeal({ name: 'X', mealType: 'Snack', items: [{ foodId: CHEESE, serving: 'scoop' }] }), /no serving/);
+  await assert.rejects(() => c.createRecipe({ name: 'X', portions: 1, timeMinutes: 5, ingredients: [{ foodId: CHEESE, serving: 'scoop' }], steps: ['a'] }), /no serving/);
+  assert.equal(writes(), before, 'nothing was written');
 });
 
 test('a drink also writes its water log, and the log follows amount changes and deletion', async () => {

@@ -29,7 +29,7 @@ Architektura a bezpečnostní model vycházejí z [kt-mcp](https://github.com/oc
 
 ## Co s tím zvládnete
 
-- **Zapisovat řečí.** „K snídani jsem měl dvě vejce a krajíc chleba.“ Agent vyhledá, přečte u každého jídla jednotku (g, ml nebo kus) a výchozí porci a zapíše ho pod správné jídlo dne.
+- **Zapisovat řečí.** „K snídani jsem měl dvě vejce a krajíc chleba.“ Agent vyhledá, přečte u každého jídla jednotku (g, ml nebo kus), výchozí porci a porce po kusech, plátcích či odměrkách a zapíše ho pod správné jídlo dne.
 - **Zapisovat oblíbené.** „Přidej moje obvyklé ovesné vločky k snídani.“ `list_my_foods` je najde mezi oblíbenými nebo naposledy zapsanými, i s množstvím z minule.
 - **Jídla, která v databázi nejsou.** „Řízek s bramborem v restauraci, asi 900 kcal a 40 g bílkovin.“ Agent vytvoří vlastní potravinu a zapíše ji; příště se použije stejná.
 - **Zapisovat recepty.** NaGram má tisíce receptů. „Najdi večeři do 500 kcal na porci s aspoň 35 g bílkovin“ → `search_recipes`, pak `log_recipe` s porcemi, které jste snědli.
@@ -49,17 +49,17 @@ Nástroje, které **mění jídelníček**, jsou označené ✏️. Agent je má
 
 | Nástroj | K čemu |
 |---|---|
-| `search_food` | Hledá jídla podle českého názvu (diakritika a velikost písmen nevadí) nebo 13místného čárového kódu EAN. Každý nález říká, v čem se měří (`g`, `ml` nebo `piece`), k čemu se vztahují živiny (100 g, 100 ml nebo 1 kus) a jeho výchozí porci s živinami té porce. Vrací `food_id`, který ostatní nástroje potřebují. |
+| `search_food` | Hledá jídla podle českého názvu (diakritika a velikost písmen nevadí) nebo 13místného čárového kódu EAN. Každý nález říká, v čem se měří (`g`, `ml` nebo `piece`), k čemu se vztahují živiny (100 g, 100 ml nebo 1 kus) a jeho výchozí porci s živinami té porce a pojmenované porce, které web u jídla má (`slice` plátek, `piece` kus, `scoop` odměrka, `glass` sklenice, `portion` porce…) s velikostí jedné. Vrací `food_id`, který ostatní nástroje potřebují. |
 | `get_food` | Jedno jídlo podle `food_id`. |
 | `find_food_by_barcode` | Balený výrobek podle EAN. |
 | `list_my_foods` | Oblíbené (`source: "favorites"`, výchozí), naposledy zapsané s množstvím z minule (`"recent"`) nebo vlastní potraviny (`"own"`); volitelně filtr podle názvu. |
 | `set_favorite_food` ✏️ | Označí / odznačí oblíbené. |
 | `create_own_food` ✏️ | Přidá potravinu, kterou databáze nemá, s živinami na 100 g / 100 ml / 1 kus. Uloží se na webu jen pro váš účet (stav „Pending“); shodná se znovu použije, nezduplikuje. |
-| `log_food` ✏️ | Zapíše záznam: `amount` s `unit` přesně tak, jak se jídlo měří (`3` + `piece` u vajec), nebo `portions` výchozí porce. Jednotka, která jídlu neodpovídá, se **odmítne** místo špatného zápisu. Vytvoří slot jídla, pokud ho den nemá; nápoj dostane i záznam o pití, stejně jako v aplikaci. |
+| `log_food` ✏️ | Zapíše záznam: `amount` s `unit` přesně tak, jak se jídlo měří (`3` + `piece` u vajec), `serving` s `count` (`slice` + `2`), nebo `portions` výchozí porce. Do jídelníčku se ukládá jen výsledné množství v g, ml nebo kusech. Jednotka, která jídlu neodpovídá, se **odmítne** místo špatného zápisu. Vytvoří slot jídla, pokud ho den nemá; nápoj dostane i záznam o pití, stejně jako v aplikaci. |
 | `log_custom_food` ✏️ | `create_own_food` a `log_food` v jednom kroku — pro restaurační jídlo nebo hodnotu z etikety. |
 | `log_recipe` ✏️ | Zapíše recept z katalogu nebo vlastní, buď v porcích, nebo v **gramech** hotového jídla (`grams`, ne obojí). Web zná jen porce, proto se gramy přepočtou váhou jedné porce hotového jídla a celé gramy zůstanou u řádku jako popisek. |
 | `list_my_meals` / `log_my_meal` ✏️ | Vaše uložená jídla („moje jídla“) se součty; zapíše jedno do dne jako nový blok jídla. |
-| `create_my_meal` ✏️ | Vytvoří uložené jídlo ze surovin a množství (nejblíž vlastnímu receptu); textový `description` může nést postup. Staví se na pomocném dni, který se zase smaže; do jídelníčku se nic nezapíše. |
+| `create_my_meal` ✏️ | Vytvoří uložené jídlo ze surovin a množství (nejblíž vlastnímu receptu); textový `description` může nést postup. Staví se na pomocném dni, který se zase smaže; do jídelníčku se nic nezapíše. Surovinu lze zadat i po porcích (`serving` + `count`). |
 | `save_meal_from_diary` ✏️ | Uloží jídlo, které už v jídelníčku je, pod názvem. |
 | `delete_my_meal` ✏️ | Smaže uložené jídlo (přijme jen uložená jídla, nikdy jídlo dne). |
 
@@ -78,7 +78,7 @@ Nástroje, které **mění jídelníček**, jsou označené ✏️. Agent je má
 
 | Nástroj | K čemu |
 |---|---|
-| `update_diary_entry` ✏️ | Změní množství jednoho řádku (a drží krok se záznamem o pití; u receptu v porcích nebo `grams`) a/nebo ho přesune k jinému jídlu téhož dne. |
+| `update_diary_entry` ✏️ | Změní množství jednoho řádku (a drží krok se záznamem o pití; u receptu v porcích nebo `grams`) a/nebo ho přesune k jinému jídlu téhož dne. U potraviny lze množství zadat i jako `serving` + `count`. |
 | `delete_diary_entry` ✏️ | Smaže jeden řádek s jeho záznamem o pití; jídlo zmizí, pokud to byl poslední řádek. Den znovu načte a ověří. |
 | `copy_meal` ✏️ | Zkopíruje jídlo na jiný den či slot, jako další blok — nebo s `replace` přes jídlo téhož slotu v cílovém dni. Není idempotentní. |
 | `copy_day` ✏️ | Zkopíruje celý den. Web **přepíše jídla** cílového dne (poznámka a samostatné záznamy vody zůstanou), proto se cíl se záznamy odmítne, pokud není `replace: true`. |
@@ -99,7 +99,7 @@ Nástroje, které **mění jídelníček**, jsou označené ✏️. Agent je má
 | `reorder_my_meals` ✏️ | Změní pořadí uložených jídel („moje jídla“). |
 | `list_favorite_recipes` / `set_favorite_recipe` ✏️ | Oblíbené recepty. |
 | `list_my_recipes` | Recepty, které jste sami vytvořili („Mnou vytvořené“), od nejnovějších, s váhou hotového jídla a živinami na 100 g. |
-| `create_my_recipe` ✏️ | Vytvoří vlastní recept („Vytvořit recept“): název, porce, čas, suroviny (potraviny s množstvím na **celý** recept v jednotce dané potraviny) a kroky postupu; volitelně `finished_weight_g` (váha celého hotového jídla na váze), obtížnost, za tepla/za studena, jídla a odpočinek. Použitelný hned přes `log_recipe`; vidí ho jen váš účet (stav Pending). |
+| `create_my_recipe` ✏️ | Vytvoří vlastní recept („Vytvořit recept“): název, porce, čas, suroviny (potraviny s množstvím na **celý** recept v jednotce dané potraviny) a kroky postupu; volitelně `finished_weight_g` (váha celého hotového jídla na váze), obtížnost, za tepla/za studena, jídla a odpočinek. Použitelný hned přes `log_recipe`; vidí ho jen váš účet (stav Pending). Surovinu lze zadat i jako `serving` + `count`. |
 | `update_my_recipe` ✏️ / `delete_my_recipe` ✏️ | Změní nebo smaže vlastní recept (katalogové se odmítnou). Suroviny a porce se mění spolu. Je-li recept už v deníku, web změnu uloží jako nový recept (nové `recipe_id` a `slug`). Záznamy už zapsané ze smazaného receptu v jídelníčku zůstanou. |
 
 Aktivity (z hodinek nebo telefonu) ukazuje `get_day`; webová aplikace nemá způsob, jak je přidat, takže na to nástroj není.

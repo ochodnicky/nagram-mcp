@@ -52,7 +52,7 @@ export function registerPrompts(server: McpServer): void {
       text(
         `Add my favourite "${food}" to my NaGram diary.\n\n` +
           `1. Call list_my_foods with query "${food}". If there are several matches, show them and ask which one I mean. If there are none, try source "recent", then search_food, and tell me which list it came from.\n` +
-          `2. Amount: ${amount ?? 'not given — ask me'}. Meal: ${meal ?? 'not given — ask me'}. Date: ${date ?? 'today'}. A count like "2 slices" is logged as portions of the food's default portion (or in its own unit: piece for countable foods); a weight in grams only for foods measured in g.\n` +
+          `2. Amount: ${amount ?? 'not given — ask me'}. Meal: ${meal ?? 'not given — ask me'}. Date: ${date ?? 'today'}. A count like "2 slices" is logged as serving with count when the food lists that serving (serving "slice", count 2); else in its own unit (piece for countable foods) or as portions of the default portion. A weight in grams only for foods measured in g.\n` +
           `3. Tell me the food, amount, meal and date you are about to log, and call log_food only after I confirm.`,
       ),
   );

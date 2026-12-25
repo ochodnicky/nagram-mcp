@@ -49,6 +49,8 @@ const eggs = await client.searchFoods('vejce', 5);
 ok('search finds eggs', eggs.items.length > 0, eggs.items.map(f => `${f.name} [${f.unit}]`).join(' | '));
 const boiled = eggs.items.find(f => f.unit === 'piece') ?? eggs.items[0];
 const one = await client.getFood(boiled.food_id);
+const sliced = (await client.searchFoods('eidam', 30)).items.find(f => f.unit === 'g' && f.servings.some(s => s.serving === 'slice'));
+ok('foods carry named servings', Boolean(sliced), sliced ? `${sliced.name}: ${sliced.servings.map(s => `${s.serving} ${s.amount} g`).join(', ')}` : 'no sliced cheese found');
 ok('get_food by id', one.food_id === boiled.food_id && one.nutrients.kcal !== null, `${one.name}: ${one.nutrients.kcal} kcal per ${one.per_amount} ${one.unit}`);
 ok('accent-free search matches accented names', (await client.searchFoods('Rajče', 3)).items.some(f => /raj/i.test(f.name)));
 const fav = await client.listFavoriteFoods(undefined, 5, 0);
@@ -151,6 +153,12 @@ try {
     ok('a unit that does not match the food is refused', refused);
     const r2 = await client.logFood({ foodId: eggPiece.food_id, portions: 1, date: testDay, mealType: 'Breakfast' });
     ok('portions resolve to the default portion', r2.entry.amount === (eggPiece.portion_size ?? 1) && !r2.created_meal);
+    if (sliced) {
+      const slice = sliced.servings.find(s => s.serving === 'slice');
+      const r3 = await client.logFood({ foodId: sliced.food_id, serving: 'slice', count: 2, date: testDay, mealType: 'Breakfast' });
+      ok('two slices are saved as their weight', r3.entry.amount === Math.round(slice.amount * 20) / 10, `${r3.entry.amount} g`);
+      await client.deleteEntry(testDay, r3.entry.entry_id);
+    }
     const d1 = await client.getDay(testDay);
     ok('both lines are in one meal', d1.meals.length === 1 && d1.meals[0].entries.length === 2);
 

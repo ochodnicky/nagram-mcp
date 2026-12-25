@@ -47,6 +47,31 @@ export interface Goals {
   salt: number | null;
 }
 
+/**
+ * The named servings the site knows for a food ("po kusech, plátcích, odměrkách"), with the app's Czech labels.
+ * The order is the app's: kinds of one group (slice, thin slice, thick slice) sit together.
+ */
+export const SERVING_NAMES: Record<string, string> = {
+  slice: 'Plátek', slice_small: 'Tenký plátek', slice_large: 'Silný plátek',
+  piece: 'Kus', piece_small: 'Malý kus', piece_large: 'Velký kus',
+  espresso: 'Espresso', espresso_double: 'Doppio',
+  cup: 'Šálek', cup_small: 'Malý šálek', cup_large: 'Velký šálek',
+  glass: 'Sklenice', shot: 'Panák', scoop: 'Odměrka', handful: 'Hrst',
+  tablespoon: 'Lžíce', baking: 'Na pečení', teaspoon: 'Lžička', pinch: 'Špetka',
+  portion: 'Porce', portion_small: 'Malá porce', portion_large: 'Velká porce',
+};
+
+/** One named serving of a food. The diary does not remember it: a line is saved as the plain quantity. */
+export interface Serving {
+  /** The site's kind, e.g. "slice" or "scoop". */
+  serving: string;
+  name: string;
+  /** The weight or count of ONE such serving, in the food's unit. */
+  amount: number;
+  /** True when the site has low confidence in the figure (the app labels it "Odhad" or asks the user for it). */
+  estimate: boolean;
+}
+
 /** A food from the database or the user's own foods. Nutrition is for `per_amount` of `unit`. */
 export interface Food {
   food_id: string;
@@ -61,6 +86,7 @@ export interface Food {
   package_size: number | null;
   /** Nutrition of one default portion, computed exactly here. */
   per_portion: Nutrients | null;
+  servings: Serving[];
   is_own: boolean;
   /** Own foods start as "Pending" (visible to you only). */
   status: string;

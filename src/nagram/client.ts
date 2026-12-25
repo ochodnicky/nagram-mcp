@@ -210,6 +210,18 @@ export interface LogResult {
   warnings: string[];
 }
 
+/** How much of a food: exactly one of `amount` (with `unit`), `portions` or `serving` (with `count`). */
+export interface Quantity {
+  amount?: number;
+  unit?: FoodUnit;
+  /** Number of default portions. */
+  portions?: number;
+  /** A named serving of the food, e.g. "slice"; see Food.servings. */
+  serving?: string;
+  /** How many of `serving`; 1 when left out. */
+  count?: number;
+}
+
 export interface OwnFoodInput {
   name: string;
   unit: FoodUnit;
@@ -231,7 +243,7 @@ export interface RecipeInput {
   portions: number;
   timeMinutes: number;
   /** Quantities of the WHOLE recipe, in each food's own unit. */
-  ingredients: Array<{ foodId: string; amount: number; unit: FoodUnit }>;
+  ingredients: Array<{ foodId: string } & Quantity>;
   steps: string[];
   restingMinutes?: number;
   difficulty?: 'Easy' | 'Medium' | 'Difficult';
@@ -757,13 +769,13 @@ export class NagramClient {
   }
 
   /** Validates the foods of a recipe and returns them with the quantity of the WHOLE recipe, the way the site's form sends it. */
-  private async recipeIngredients(items: Array<{ foodId: string; amount: number; unit: FoodUnit }>): Promise<Array<{ ingredient: string; amount: string; count_macros: boolean; segment: string }>> {
+  private async recipeIngredients(items: Array<{ foodId: string } & Quantity>): Promise<Array<{ ingredient: string; amount: string; count_macros: boolean; segment: string }>> {
     if (items.length === 0) throw new NagramError('A recipe needs at least one ingredient.');
     if (items.length > 40) throw new NagramError('At most 40 ingredients per recipe.');
     const out: Array<{ ingredient: string; amount: string; count_macros: boolean; segment: string }> = [];
     for (const item of items) {
       const food = await this.getFood(item.foodId);
-      const amount = this.resolveAmount(food, { amount: item.amount, unit: item.unit });
+      const amount = this.resolveAmount(food, item);
       out.push({ ingredient: food.food_id, amount: amount.toFixed(2), count_macros: true, segment: 'Main' });
     }
     return out;
@@ -1014,10 +1026,23 @@ export class NagramClient {
     return { mealId: id, created: true };
   }
 
-  /** Quantity for a food: either `amount` in the food's own unit or `portions` of its default portion. */
-  private resolveAmount(food: Food, input: { amount?: number; unit?: FoodUnit; portions?: number }): number {
-    const { amount, unit, portions } = input;
-    if ((amount === undefined) === (portions === undefined)) throw new NagramError('Give either amount (with unit) or portions, not both and not neither.');
+  /** A quantity of a food in the food's own unit, from `amount`, default `portions` or a named `serving`. */
+  private resolveAmount(food: Food, input: Quantity): number {
+    const { amount, unit, portions, serving, count } = input;
+    if ([amount, portions, serving].filter(v => v !== undefined).length !== 1) throw new NagramError('Give either amount (with unit), portions or serving (with count): exactly one of them.');
+    if (count !== undefined && serving === undefined) throw new NagramError('count goes with serving: say which serving it counts, or give amount or portions.');
+    if (serving !== undefined) {
+      const found = food.servings.find(s => s.serving === serving);
+      if (!found) {
+        const known = food.servings.map(s => `${s.serving} (${s.name}, ${s.amount} ${food.unit})`).join(', ');
+        throw new NagramError(`"${food.name}" has no serving "${serving}". ${known ? `It has: ${known}.` : `The site knows no servings for it; give amount in ${food.unit}.`}`);
+      }
+      const n = count ?? 1;
+      // One decimal, as the app rounds a quantity.
+      const total = Math.round(n * found.amount * 10) / 10;
+      if (!(total > 0)) throw new NagramError('count must be greater than 0.');
+      return total;
+    }
     if (portions !== undefined) {
       if (!(portions > 0)) throw new NagramError('portions must be greater than 0.');
       if (food.portion_size === null || !(food.portion_size > 0)) {
@@ -1036,7 +1061,13 @@ export class NagramClient {
     return amount;
   }
 
-  async logFood(input: { foodId: string; amount?: number; unit?: FoodUnit; portions?: number; date: string; mealType: MealType }): Promise<LogResult> {
+  /** Said after a write that used a serving whose size the site is not sure of. */
+  private servingWarnings(food: Food, input: Quantity): string[] {
+    const used = food.servings.find(s => s.serving === input.serving);
+    return used?.estimate ? [`The size of one "${used.name}" of "${food.name}" (${used.amount} ${food.unit}) is only an estimate on the site; correct it with amount if the user knows better.`] : [];
+  }
+
+  async logFood(input: { foodId: string; date: string; mealType: MealType } & Quantity): Promise<LogResult> {
     assertCalendarDate(input.date);
     const food = await this.getFood(input.foodId);
     const amount = this.resolveAmount(food, input);
@@ -1050,7 +1081,7 @@ export class NagramClient {
     }
     const entry = isRecord(json) ? parseFoodEntry(json) : null;
     if (!entry) throw new NagramError('The site accepted the entry but sent no usable answer; check the day with get_day before logging again.');
-    const warnings = await this.mirrorDrinks(input.date, [entry]);
+    const warnings = [...this.servingWarnings(food, input), ...(await this.mirrorDrinks(input.date, [entry]))];
     return { date: input.date, meal_type: input.mealType, meal_id: mealId, created_meal: created, entry, warnings };
   }
 
@@ -1159,10 +1190,11 @@ export class NagramClient {
    * Changes the quantity of a line and/or moves it to another meal of the same day.
    * A drink's water log follows the new quantity; a meal left empty is removed.
    */
-  async updateEntry(input: { date: string; entryId: string; amount?: number; unit?: FoodUnit; portions?: number; grams?: number; mealType?: MealType }): Promise<{ entry: DiaryEntry; moved_to: string | null; warnings: string[] }> {
+  async updateEntry(input: { date: string; entryId: string; grams?: number; mealType?: MealType } & Quantity): Promise<{ entry: DiaryEntry; moved_to: string | null; warnings: string[] }> {
     assertCalendarDate(input.date);
-    if (input.amount === undefined && input.portions === undefined && input.grams === undefined && input.mealType === undefined) {
-      throw new NagramError('Nothing to change: give a new amount, portions or grams, a different meal_type, or both.');
+    const newFoodQuantity = [input.amount, input.portions, input.serving, input.count].some(v => v !== undefined);
+    if (!newFoodQuantity && input.grams === undefined && input.mealType === undefined) {
+      throw new NagramError('Nothing to change: give a new amount, portions, serving or grams, a different meal_type, or both.');
     }
     const ctx = await this.findEntry(input.date, input.entryId);
     const { entry } = ctx;
@@ -1172,10 +1204,13 @@ export class NagramClient {
     // Everything that can be refused is checked before a meal block is created for a move.
     if (entry.kind === 'food') {
       if (input.grams !== undefined) throw new NagramError('grams is for recipe lines. For a food line give amount with unit "g".');
-      if (input.amount !== undefined || input.portions !== undefined) {
+      if (newFoodQuantity) {
         const food = await this.getFood(entry.item_id);
         body['amount'] = this.resolveAmount(food, input);
+        warnings.push(...this.servingWarnings(food, input));
       }
+    } else if (input.serving !== undefined || input.count !== undefined) {
+      throw new NagramError('serving and count are for food lines. For a recipe line give portions or grams.');
     } else if (input.amount !== undefined || input.portions !== undefined || input.grams !== undefined) {
       if ([input.amount, input.portions, input.grams].filter(v => v !== undefined).length > 1) throw new NagramError('Give portions or grams, not both (amount means portions for a recipe line).');
       const quantity = entryQuantity(entry);
@@ -1398,7 +1433,7 @@ export class NagramClient {
     name: string;
     description?: string;
     mealType: MealType;
-    items: Array<{ foodId: string; amount?: number; unit?: FoodUnit; portions?: number }>;
+    items: Array<{ foodId: string } & Quantity>;
   }): Promise<SavedMeal> {
     const name = input.name.trim();
     if (name === '') throw new NagramError('Give the saved meal a name.');

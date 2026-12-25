@@ -7,7 +7,7 @@ import { strict as assert } from 'node:assert';
 import { afterEach, beforeEach, test } from 'node:test';
 import type { McpServer } from '@modelcontextprotocol/server';
 import { todayPrague, shiftDate } from '../nagram/client.js';
-import { BEER, EGG, FakeSite, RECIPE, SKYR } from '../nagram/testkit.js';
+import { BEER, EGG, FakeSite, RECIPE, SKYR, CHEESE } from '../nagram/testkit.js';
 import { loggableArgs, registerTools } from './tools.js';
 
 type Handler = (args: Record<string, unknown>) => Promise<{ content: Array<{ text: string }>; structuredContent?: Record<string, any>; isError?: boolean }>;
@@ -127,6 +127,14 @@ test('an empty day still reports goals (the account defaults) so "what is left t
   assert.equal(out['goals_source'], 'default');
   assert.equal(out['progress'].kcal.remaining, 2000);
   assert.equal(out['water'].goal_ml, 2000);
+});
+
+test('search_food lists servings and log_food takes one with a count', async () => {
+  const found = await ok('search_food', { query: 'eidam' });
+  assert.deepEqual(found.results[0].servings[0], { serving: 'slice', name: 'Plátek', amount: 20, unit: 'g', estimate: true });
+  const logged = await ok('log_food', { food_id: CHEESE, meal_type: 'Lunch', serving: 'portion', count: 2, date: FUTURE });
+  assert.equal(logged.logged.amount, 80);
+  assert.equal(logged.logged.unit, 'g');
 });
 
 test('a wrong unit comes back as an in-band tool error that says what to do', async () => {
@@ -374,6 +382,8 @@ test('recipe input schemas reject what the site would refuse', () => {
   assert.equal(schema.safeParse({ ...ok1, portions: 1.5 }).success, false);
   assert.equal(schema.safeParse({ ...ok1, steps: [] }).success, false);
   assert.equal(schema.safeParse({ ...ok1, ingredients: [{ food_id: 'a', amount: 1 }] }).success, false);
+  assert.equal(schema.safeParse({ ...ok1, ingredients: [{ food_id: 'a', serving: 'slice', count: 2 }] }).success, true);
+  assert.equal(schema.safeParse({ ...ok1, ingredients: [{ food_id: 'a', serving: 'portion', portions: 3 }] }).success, false, 'portions is not silently dropped');
 });
 
 // ------------------------------------------------------------------ recipes in grams
